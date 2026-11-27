@@ -59,6 +59,7 @@
     - `setFitMode(mode)`
     - `setScrollMode(mode)`
     - `setDetailDpi(dpi)`
+      - `setDeskew(enabled)`은 열린 문서에서 기울임 보정을 켜거나 끕니다. 보정이 켜지면 PDFium 미리보기에서 각도를 측정하고, 합성과 주석·북마크 좌표에 같은 각도를 씁니다.
     - `setColorAdjustments({ invert?, brightness? })` — 지정한 항목만 갱신하고 WebGPU 페이지를 다시 합성합니다.
     - `fitWidth()`
     - `fitHeight()`

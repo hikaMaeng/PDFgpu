@@ -127,6 +127,7 @@ export interface PdfGpuViewerState {
     detailDpi: number;
     /** Configured page color settings. The viewer applies these when backend is 'webgpu'. */
     colorAdjustments?: PdfGpuColorAdjustmentState;
+    deskew?: boolean;
     visiblePages: number[];
     loading: boolean;
     loadPhase: PdfGpuLoadPhase;
@@ -154,6 +155,8 @@ export interface PdfGpuViewerController extends PdfGpuCaptureController {
     setDetailDpi(dpi: number): void;
     /** Updates the provided WebGPU page color settings and schedules a repaint. */
     setColorAdjustments(update: PdfGpuColorAdjustments): void;
+    /** Changes scan correction without reopening the document. */
+    setDeskew(enabled: boolean): void;
     fitWidth(): void;
     fitHeight(): void;
     fitPage(): void;

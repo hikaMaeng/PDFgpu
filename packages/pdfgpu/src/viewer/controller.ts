@@ -84,7 +84,6 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private readonly unsubscribeSlots?: () => void;
   private readonly listeners = new Set<(state: PdfGpuViewerState) => void>();
   private readonly pageShells = new Map<number, HTMLElement>();
-  private readonly deskew: boolean;
   private readonly pageSkews = new Map<number, number>();
   private deskewChanged = false;
 
@@ -163,7 +162,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.pageGap = options.pageGap ?? DEFAULT_PAGE_GAP;
     this.spreadGap = options.spreadGap ?? DEFAULT_SPREAD_GAP;
     this.detailDpi = this.state.detailDpi;
-    this.deskew = options.deskew === true;
+    this.state.deskew = options.deskew === true;
     this.currentBucketDpi = this.detailDpi;
     this.baseScale = this.state.zoom;
 
@@ -186,10 +185,15 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     const slots = () => pool?.getViewerSlots() ?? sharedSlots;
     this.scheduler = new ProgressiveRasterScheduler({
       slots,
-      render: (slot, task, signal) => pool
-        ? pool.tryRenderForViewer(slot, task, task.kind === 'preview' && this.shouldDetectSkew(task.pageIndex))
-        : this.renderRaster(task, signal),
-      has: (task) => (task.kind === 'preview' ? this.previewCache : this.detailCache).has(task.key),
+      render: (slot, task, signal) => {
+        const detectSkew = task.kind === 'preview' && this.shouldDetectSkew(task.pageIndex);
+        if (!pool) return this.renderRaster(task, signal);
+        const render = pool.tryRenderForViewer(slot, task, detectSkew);
+        return detectSkew ? render?.then((raster) => ({ ...raster, skewDegrees: raster.skewDegrees ?? 0 })) : render;
+      },
+      has: (task) => task.kind === 'preview'
+        ? this.previewCache.has(task.key) && !this.shouldDetectSkew(task.pageIndex)
+        : this.detailCache.has(task.key),
       canPrefetch: (pageIndex, anchor, bytes) => this.canPrefetch(pageIndex, anchor, bytes),
       cache: (task, raster, anchor) => this.storeRaster(task, raster, anchor),
       changed: (pageIndex) => this.onRasterChanged(pageIndex),
@@ -270,6 +274,16 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.rebuildLayout();
     this.applyVisibleShells();
     this.scheduleUpdate();
+    this.notify();
+  }
+
+  setDeskew(enabled: boolean): void {
+    this.assertAlive();
+    if (this.state.deskew === enabled) return;
+    this.state.deskew = enabled;
+    this.deskewChanged = true;
+    this.scheduler.invalidateDetailTiles();
+    this.scheduleUpdate(true);
     this.notify();
   }
 
@@ -405,7 +419,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     const dpi = Math.max(this.detailDpi, 192);
     const { widthPts, heightPts } = manifestPage;
     const displayRect = screenRectToAbsoluteRect(page, start, end, scrollTop, widthPts, heightPts);
-    const skew = this.pageSkews.get(page.index);
+    const skew = this.skewFor(page.index);
     const rotation = skew ? pageRotation(page, scrollTop, skew) : undefined;
     const selection = pageRectToViewportRect(page, viewportToPageRect(page, start, end, scrollTop), scrollTop);
     const source = rotation ? sourceBounds(rotation, selection) : selection;
@@ -452,7 +466,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     const page = this.layout.pagePositions[pageIndex];
     const source = this.manifest?.pages[pageIndex];
     if (!page || !source || source.widthPts <= 0 || source.heightPts <= 0) return undefined;
-    return pageTransform(page, source.widthPts, source.heightPts, this.viewport.scrollTop, this.pageSkews.get(pageIndex) ?? 0);
+    return pageTransform(page, source.widthPts, source.heightPts, this.viewport.scrollTop, this.skewFor(pageIndex));
   }
 
   projectOverlays(overlays: PdfGpuOverlayItem[]): PdfGpuOverlayProjection[] {
@@ -464,9 +478,9 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       scrollTop,
       this.manifest?.pages.map((page) => ({ width: page.widthPts, height: page.heightPts })) ?? [],
     );
-    if (!this.deskew) return projections;
+    if (!this.state.deskew) return projections;
     return projections.map((projection) => {
-      const skew = this.pageSkews.get(projection.pageIndex);
+      const skew = this.skewFor(projection.pageIndex);
       if (!skew) return projection;
       const { radians, centerX, centerY } = pageRotation(this.layout.pagePositions[projection.pageIndex], scrollTop, skew);
       return { ...projection, rotation: { radians, centerX, centerY } };
@@ -708,7 +722,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       if (!page || !source) return [];
       const width = Math.max(1, Math.round(source.widthPts * dpi / 72));
       const height = Math.max(1, Math.round(source.heightPts * dpi / 72));
-      return visibleDetailTiles(page, sourceViewport(page, bounds, this.pageSkews.get(index) ?? 0), dpi, scale, width, height);
+      return visibleDetailTiles(page, sourceViewport(page, bounds, this.skewFor(index)), dpi, scale, width, height);
     });
   }
 
@@ -720,13 +734,21 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     }
     if (generation !== this.loadGeneration) throw new DOMException('render aborted', 'AbortError');
     const { pageIndex, dpi } = task;
-    if (task.kind === 'preview') return this.engine.renderPreview({ pageIndex, dpi, signal, detectSkew: this.shouldDetectSkew(pageIndex) });
+    if (task.kind === 'preview') {
+      const detectSkew = this.shouldDetectSkew(pageIndex);
+      const raster = await this.engine.renderPreview({ pageIndex, dpi, signal, detectSkew });
+      return detectSkew && raster.skewDegrees === undefined ? { ...raster, skewDegrees: 0 } : raster;
+    }
     const { tileX, tileY, tileWidth, tileHeight } = task;
     return this.engine.renderTile({ pageIndex, dpi, tileX, tileY, tileWidth, tileHeight, signal });
   }
 
   private shouldDetectSkew(pageIndex: number): boolean {
-    return this.deskew && !this.pageSkews.has(pageIndex);
+    return this.state.deskew === true && !this.pageSkews.has(pageIndex);
+  }
+
+  private skewFor(pageIndex: number): number {
+    return this.state.deskew ? this.pageSkews.get(pageIndex) ?? 0 : 0;
   }
 
   private previewKeepKeys(pageIndex?: number, anchor?: number): Set<string> {
@@ -750,7 +772,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     for (const entry of this.detailCache.values()) {
       if (entry.dpi !== this.currentBucketDpi || !this.visiblePages.includes(entry.pageIndex)) continue;
       const page = this.layout.pagePositions[entry.pageIndex];
-      if (page && detailTileVisible(entry, page, sourceViewport(page, bounds, this.pageSkews.get(entry.pageIndex) ?? 0), scale)) keep.add(entry.key);
+      if (page && detailTileVisible(entry, page, sourceViewport(page, bounds, this.skewFor(entry.pageIndex)), scale)) keep.add(entry.key);
     }
     return keep;
   }
@@ -761,8 +783,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     const cache = isPreview ? this.previewCache : this.detailCache;
     const keep = isPreview ? this.previewKeepKeys(task.pageIndex, prefetchAnchor) : this.detailKeepKeys(this.viewportBounds());
     if ((!isPreview || prefetchAnchor !== undefined) && !cache.canFit(raster.width * raster.height * 4, keep)) return false;
-    if (isPreview && this.shouldDetectSkew(task.pageIndex)) {
-      const degrees = raster.skewDegrees ?? 0;
+    if (isPreview && raster.skewDegrees !== undefined && this.shouldDetectSkew(task.pageIndex)) {
+      const degrees = raster.skewDegrees;
       const skew = Math.abs(degrees) >= MIN_DESKEW_DEGREES && Math.abs(degrees) <= 3 ? degrees : 0;
       this.pageSkews.set(task.pageIndex, skew);
       if (skew) {
@@ -872,7 +894,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       if (!visibleSet.has(entry.pageIndex)) continue;
       if (entry.dpi !== this.currentBucketDpi) continue;
       const page = this.layout.pagePositions[entry.pageIndex];
-      if (!page || !detailTileVisible(entry, page, sourceViewport(page, bounds, this.pageSkews.get(entry.pageIndex) ?? 0), sourceScale)) continue;
+      if (!page || !detailTileVisible(entry, page, sourceViewport(page, bounds, this.skewFor(entry.pageIndex)), sourceScale)) continue;
       const pageEntries = detailByPage.get(entry.pageIndex);
       if (pageEntries) pageEntries.push(entry);
       else detailByPage.set(entry.pageIndex, [entry]);
@@ -883,7 +905,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       if (!page) continue;
 
       const pageLeft = page.left;
-      const skew = this.pageSkews.get(pageIndex);
+      const skew = this.skewFor(pageIndex);
       const rotation = skew ? pageRotation(page, viewportTop, skew) : undefined;
       const preview = this.previewCache.get(previewTask(pageIndex).key);
 
