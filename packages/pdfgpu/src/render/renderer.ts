@@ -78,7 +78,7 @@ function imageSize(source: PdfImageSource): { width: number; height: number } {
   return { width: 1, height: 1 };
 }
 
-function vertexData(tile: RenderedTile, frameWidth: number, frameHeight: number): Float32Array {
+function vertexData(tile: Rect & { rotation?: PageRotation }, frameWidth: number, frameHeight: number, paper = false): Float32Array {
   const x0 = tile.left;
   const y0 = tile.top;
   const x1 = tile.left + tile.width;
@@ -106,14 +106,16 @@ function vertexData(tile: RenderedTile, frameWidth: number, frameHeight: number)
   const cy0 = 1 - y0 / frameHeight * 2;
   const cx1 = x1 / frameWidth * 2 - 1;
   const cy1 = 1 - y1 / frameHeight * 2;
+  const u0 = paper ? -1 : 0;
+  const u1 = paper ? -1 : 1;
 
   return new Float32Array([
-    cx0, cy0, 0, 0,
-    cx1, cy0, 1, 0,
-    cx0, cy1, 0, 1,
-    cx0, cy1, 0, 1,
-    cx1, cy0, 1, 0,
-    cx1, cy1, 1, 1
+    cx0, cy0, u0, 0,
+    cx1, cy0, u1, 0,
+    cx0, cy1, u0, 1,
+    cx0, cy1, u0, 1,
+    cx1, cy0, u1, 0,
+    cx1, cy1, u1, 1
   ]);
 }
 
@@ -399,15 +401,28 @@ export class PageRenderer {
     // Resolve every tile's texture and pack all vertex data into one array
     // before the pass starts, so the pass itself allocates nothing.
     const drawable: { bindGroup: WebGpuBindGroupLike; firstVertex: number; clip?: Rect }[] = [];
-    const vertices = new Float32Array(frame.tiles.length * 6 * VERTEX_STRIDE);
+    let paperClips: Set<Rect> | undefined;
+    if (this.transparentBackground) {
+      for (const { rotation } of frame.tiles) {
+        if (rotation) (paperClips ??= new Set()).add(rotation.clip);
+      }
+    }
+    const vertices = new Float32Array((frame.tiles.length + (paperClips?.size ?? 0)) * 6 * VERTEX_STRIDE);
     let vertexCursor = 0;
     for (const tile of frame.tiles) {
       const entry = this.getOrCreateTexture(tile.source);
       if (!entry) continue;
       const bindGroup = this.getOrCreateBindGroup(entry);
       if (!bindGroup) continue;
+      const clip = tile.rotation?.clip;
+      if (clip && paperClips?.delete(clip)) {
+        // Draw the paper under the rotated raster so its exposed corners stay opaque.
+        vertices.set(vertexData(clip, frame.width, frame.height, true), vertexCursor * VERTEX_STRIDE);
+        drawable.push({ bindGroup, firstVertex: vertexCursor, clip });
+        vertexCursor += 6;
+      }
       vertices.set(vertexData(tile, frame.width, frame.height), vertexCursor * VERTEX_STRIDE);
-      drawable.push({ bindGroup, firstVertex: vertexCursor, clip: tile.rotation?.clip });
+      drawable.push({ bindGroup, firstVertex: vertexCursor, clip });
       vertexCursor += 6;
     }
 
@@ -579,11 +594,17 @@ export class PageRenderer {
     }
 
     const ctx = this.frameContext;
+    const filledPaper = this.transparentBackground ? new Set<Rect>() : null;
     if (ctx) for (const tile of frame.tiles) {
       const rotation = tile.rotation;
       if (rotation) {
-        ctx.save();
         const { left, top, width, height } = rotation.clip;
+        if (filledPaper && !filledPaper.has(rotation.clip)) {
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(left, top, width, height);
+          filledPaper.add(rotation.clip);
+        }
+        ctx.save();
         ctx.beginPath();
         ctx.rect(left, top, width, height);
         ctx.clip();
@@ -657,8 +678,9 @@ export class PageRenderer {
 
         @fragment
         fn fragmentMain(in: VertexOut) -> @location(0) vec4f {
-          let texel = textureSample(pageTexture, pageSampler, in.uv);
-          return vec4f(adjustColor(texel.rgb), 1.0);
+          let rgb = textureSample(pageTexture, pageSampler, in.uv).rgb;
+          // Paper quads use a negative U coordinate in every vertex.
+          return vec4f(adjustColor(select(rgb, vec3f(1.0), in.uv.x < 0.0)), 1.0);
         }
       `
     });
