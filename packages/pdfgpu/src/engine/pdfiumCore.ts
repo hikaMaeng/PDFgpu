@@ -1,5 +1,6 @@
 // PDFium rendering shared by the main-thread engine and the worker entry.
 import { FPDF_REVERSE_BYTE_ORDER, pdfiumRgbxToRgba } from './pixels.js';
+import { estimatePageSkew } from './skew.js';
 import type {
   PdfDocumentManifest,
   PdfImageSource,
@@ -28,6 +29,10 @@ type PdfiumFunctions = {
   FPDF_ClosePage: (pagePtr: number) => void;
   FPDF_GetPageWidthF: (pagePtr: number) => number;
   FPDF_GetPageHeightF: (pagePtr: number) => number;
+  FPDFPage_CountObjects: (pagePtr: number) => number;
+  FPDFPage_GetObject: (pagePtr: number, index: number) => number;
+  FPDFPageObj_GetType: (objectPtr: number) => number;
+  FPDFPageObj_GetBounds: (objectPtr: number, left: number, bottom: number, right: number, top: number) => boolean;
   EPDF_GetPageRotationByIndex: (docPtr: number, pageIndex: number) => number;
   FPDFBitmap_Create: (width: number, height: number, alpha: number) => number;
   FPDFBitmap_FillRect: (
@@ -67,6 +72,7 @@ export const TILE_SIZE = 512;
 // PDFium writes R, G, B, x with this flag; see engine/pixels.ts.
 const RENDER_FLAGS = FPDF_REVERSE_BYTE_ORDER;
 const WHITE = 0xffffffff;
+const PDF_PAGE_OBJECT_IMAGE = 3;
 const PT_TO_PX_SCALE = 96 / 72;
 
 const ROTATE_TO_FLAG: Record<number, number> = {
@@ -166,6 +172,32 @@ export async function ensurePdfium(): Promise<PdfiumWrapped> {
   }
 }
 
+function hasScanImage(pdfium: PdfiumWrapped, pagePtr: number, widthPts: number, heightPts: number): boolean {
+  const count = Math.min(128, pdfium.FPDFPage_CountObjects(pagePtr));
+  let boundsPtr = 0;
+  let imageCoverage = 0;
+  try {
+    for (let index = 0; index < count; index++) {
+      const objectPtr = pdfium.FPDFPage_GetObject(pagePtr, index);
+      if (pdfium.FPDFPageObj_GetType(objectPtr) !== PDF_PAGE_OBJECT_IMAGE) continue;
+      boundsPtr ||= pdfium.pdfium.wasmExports.malloc(16);
+      if (!boundsPtr) return false;
+      if (!pdfium.FPDFPageObj_GetBounds(objectPtr, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12)) continue;
+      const heap = pdfium.pdfium.HEAPU8;
+      const bounds = new DataView(heap.buffer, heap.byteOffset + boundsPtr, 16);
+      const width = bounds.getFloat32(8, true) - bounds.getFloat32(0, true);
+      const height = bounds.getFloat32(12, true) - bounds.getFloat32(4, true);
+      // Page rotation may swap the manifest's display dimensions. Area is invariant.
+      const coverage = width * height / (widthPts * heightPts);
+      if (coverage >= 0.1) imageCoverage += coverage;
+      if (imageCoverage >= 0.65) return true;
+    }
+    return false;
+  } finally {
+    if (boundsPtr) pdfium.pdfium.wasmExports.free(boundsPtr);
+  }
+}
+
 async function createBitmapImage(
   pdfium: PdfiumWrapped,
   pagePtr: number,
@@ -175,7 +207,8 @@ async function createBitmapImage(
   startY: number,
   renderWidth: number,
   renderHeight: number,
-  rotate: number
+  rotate: number,
+  measureSkew?: (pixels: Uint8Array, width: number, height: number) => void
 ): Promise<PdfImageSource> {
   const targetBitmapWidth = roundInt(bitmapWidth);
   const targetBitmapHeight = roundInt(bitmapHeight);
@@ -201,12 +234,9 @@ async function createBitmapImage(
     const bytesPerPixel = 4;
     const byteCount = targetBitmapWidth * targetBitmapHeight * bytesPerPixel;
     const sourceBytes = new Uint8ClampedArray(new ArrayBuffer(byteCount));
-    sourceBytes.set(
-      pdfium.pdfium.HEAPU8.subarray(
-        bufferPtr,
-        bufferPtr + byteCount
-      )
-    );
+    const pixels = pdfium.pdfium.HEAPU8.subarray(bufferPtr, bufferPtr + byteCount);
+    measureSkew?.(pixels, targetBitmapWidth, targetBitmapHeight);
+    sourceBytes.set(pixels);
     const imageData = new ImageData(
       pdfiumRgbxToRgba(sourceBytes),
       targetBitmapWidth,
@@ -265,6 +295,8 @@ export class PdfiumDocument {
       const scale = dpi / 72;
       const width = roundInt(page.widthPts * scale);
       const height = roundInt(page.heightPts * scale);
+      let skewDegrees = 0;
+      const scan = request.detectSkew && hasScanImage(this.pdfium, pagePtr, page.widthPts, page.heightPts);
       const source = await createBitmapImage(
         this.pdfium,
         pagePtr,
@@ -274,7 +306,8 @@ export class PdfiumDocument {
         0,
         width,
         height,
-        rotateFlag(page.rotation)
+        rotateFlag(page.rotation),
+        scan ? (pixels, width, height) => { skewDegrees = estimatePageSkew(pixels, width, height); } : undefined,
       );
       assertNotAborted(request.signal);
       return {
@@ -283,7 +316,8 @@ export class PdfiumDocument {
         height,
         dpi,
         pageIndex: request.pageIndex,
-        kind: 'preview'
+        kind: 'preview',
+        ...(request.detectSkew ? { skewDegrees } : {}),
       };
     } finally {
       this.pdfium.FPDF_ClosePage(pagePtr);

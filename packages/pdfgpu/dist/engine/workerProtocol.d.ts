@@ -21,6 +21,7 @@ export type WorkerRequest = {
     type: 'preview';
     pageIndex: number;
     dpi?: number;
+    detectSkew?: boolean;
 } | {
     id: number;
     type: 'tile';

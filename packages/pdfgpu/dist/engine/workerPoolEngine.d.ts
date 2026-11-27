@@ -45,7 +45,7 @@ export declare class WorkerPoolPdfEngine implements PdfDocumentEngine {
     open(source: PdfDocumentSource, onProgress?: PdfLoadProgressListener): Promise<PdfDocumentManifest>;
     getViewerSlots(): ViewerRasterSlot[];
     subscribeViewerSlots(listener: () => void): () => void;
-    tryRenderForViewer(id: number, task: RasterTask): Promise<PdfRasterResult> | undefined;
+    tryRenderForViewer(id: number, task: RasterTask, detectSkew?: boolean): Promise<PdfRasterResult> | undefined;
     renderPreview(request: PdfPreviewRenderRequest): Promise<PdfRasterResult>;
     renderTile(request: PdfTileRenderRequest): Promise<PdfRasterResult>;
     dispose(): Promise<void>;

@@ -12,7 +12,7 @@ import type { PdfDocumentManifest, PdfRasterResult } from '../types.js';
 export type WorkerRequest =
   | { id: number; type: 'init' }
   | { id: number; type: 'open'; bytes: ArrayBuffer; manifest?: PdfDocumentManifest }
-  | { id: number; type: 'preview'; pageIndex: number; dpi?: number }
+  | { id: number; type: 'preview'; pageIndex: number; dpi?: number; detectSkew?: boolean }
   | {
       id: number;
       type: 'tile';

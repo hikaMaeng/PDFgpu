@@ -51,7 +51,7 @@ async function handle(request) {
             case 'preview': {
                 if (!document)
                     throw new Error('worker not initialized');
-                const raster = await document.renderPreview({ pageIndex: request.pageIndex, dpi: request.dpi });
+                const raster = await document.renderPreview(request);
                 const source = raster.source;
                 reply({ id: request.id, ok: true, raster: { ...raster, source } }, [source]);
                 return;

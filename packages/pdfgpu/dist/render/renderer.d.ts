@@ -1,10 +1,12 @@
 import type { PdfGpuBackend, PdfGpuColorAdjustmentState, PdfImageSource } from '../types.js';
+import type { PageRotation } from '../viewer/pageRotation.js';
 export type RenderedTile = {
     source: PdfImageSource;
     left: number;
     top: number;
     width: number;
     height: number;
+    rotation?: PageRotation;
 };
 export type Frame = {
     width: number;

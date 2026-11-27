@@ -60,7 +60,7 @@ async function handle(request: Exclude<WorkerRequest, { type: 'cancel' }>) {
       }
       case 'preview': {
         if (!document) throw new Error('worker not initialized');
-        const raster = await document.renderPreview({ pageIndex: request.pageIndex, dpi: request.dpi });
+        const raster = await document.renderPreview(request);
         const source = raster.source as ImageBitmap;
         reply({ id: request.id, ok: true, raster: { ...raster, source } }, [source]);
         return;

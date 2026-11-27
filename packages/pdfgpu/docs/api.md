@@ -47,6 +47,7 @@
   - `options.scrollMode`: `'continuous' | 'page'`
   - `options.detailDpi`: detail tile 래스터 요청 DPI입니다. `144..384` 범위에서 48 DPI 단위로 정규화됩니다.
   - `options.colorAdjustments`: 초기 페이지 표시 색상입니다. `invert` 기본값은 `false`, `brightness` 기본값은 `0`입니다.
+  - `options.deskew`: PDFium 스캔 페이지의 작은 기울기를 표시할 때 자동 보정합니다. 기본값은 `false`입니다.
   - 공개 메서드:
     - `load(source)`
     - `setZoom(value)`
@@ -63,9 +64,18 @@
     - `fitHeight()`
     - `fitPage()`
     - `scrollToPage(index)`
+    - `getPageTransform(pageIndex)` — 표시 방향 기준 PDF 좌상단 포인트를 뷰포트 CSS 픽셀로 옮기는 affine 행렬입니다.
     - `getState()`
     - `subscribe(listener)`
     - `dispose()`
+
+## 스캔 페이지 기울기
+
+- PDFium은 `renderPreview({ pageIndex, detectSkew: true })` 요청에 `skewDegrees`를 돌려줍니다. 양수는 화면 기준 시계 방향입니다. `0`은 기울기가 작거나 신뢰할 측정값이 없는 경우를 포함합니다. 프리뷰와 상세 타일의 소스 픽셀은 원본 방향입니다.
+- 뷰어는 96 DPI 프리뷰에서 페이지별 각도를 구합니다. 본문이 담긴 스캔 이미지가 대부분을 차지하는 페이지에서 ±3° 범위를 검사하고 0.15° 이상일 때 보정합니다. 양쪽 보기에서도 페이지별 각도를 각각 사용합니다.
+- `getPageTransform`의 `{a,b,c,d,e,f}`는 `x′ = a*x + c*y + e`, `y′ = b*x + d*y + f`를 뜻합니다. 원점은 PDF의 기본 방향이 반영된 페이지의 좌상단이며 y는 아래로 증가합니다. 프리뷰의 보정 각도가 확정되면 `subscribe`로 알립니다. 스크롤 좌표가 필요한 소비자는 스크롤 이벤트에서도 변환을 읽습니다.
+- `projectOverlays`의 `left/top/width/height`는 보정 전 사각형입니다. `rotation`이 있으면 `centerX/centerY` 뷰포트 픽셀을 기준으로 `radians`만큼 회전합니다.
+- `captureRegion`은 화면과 같은 방향의 PNG를 내보냅니다. 저장할 `rect`는 선택 영역을 역변환한 뒤 원본 PDF 좌표에서 구한 축 정렬 경계입니다. PDF 파일은 읽기만 합니다.
 
 ## 상태
 

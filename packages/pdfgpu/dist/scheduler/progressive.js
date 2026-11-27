@@ -95,6 +95,9 @@ export class ProgressiveRasterScheduler {
     previewFailed(pageIndex) {
         return this.failedPreviews.has(pageIndex);
     }
+    invalidateDetailTiles() {
+        this.tiles = undefined;
+    }
     available(slot) {
         return slot.available && !this.running.has(slot.id);
     }

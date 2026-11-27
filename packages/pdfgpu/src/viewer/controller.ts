@@ -1,5 +1,5 @@
 import { buildLayout, resolveViewportWindow, spreadRows, visiblePageIndices, windowPageIndices, type LayoutMetrics } from '../layout/layout.js';
-import { findPageAtViewportPoint, projectOverlaysForVisiblePages, screenRectToAbsoluteRect } from './coordinates.js';
+import { findPageAtViewportPoint, pageRectToViewportRect, projectOverlaysForVisiblePages, screenRectToAbsoluteRect, viewportToPageRect } from './coordinates.js';
 import { RasterCache } from '../scheduler/byteBudgetCache.js';
 import { DEFAULT_COLOR_ADJUSTMENTS, updateColorAdjustments } from '../render/colorAdjustments.js';
 import { PageRenderer } from '../render/renderer.js';
@@ -7,6 +7,8 @@ import { detailSourceScale, detailTileVisible, previewTask, PREVIEW_DPI, visible
 import { ProgressiveRasterScheduler, type ViewerRasterSlot } from '../scheduler/progressive.js';
 import { WorkerPoolPdfEngine } from '../engine/workerPoolEngine.js';
 import { captureSourceRect } from './capture.js';
+import { pageRotation, pageTransform, sourceBounds, sourceViewport } from './pageRotation.js';
+import { MIN_DESKEW_DEGREES } from '../engine/skew.js';
 import {
   type PdfDocumentManifest,
   type PdfDocumentSource,
@@ -82,6 +84,9 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private readonly unsubscribeSlots?: () => void;
   private readonly listeners = new Set<(state: PdfGpuViewerState) => void>();
   private readonly pageShells = new Map<number, HTMLElement>();
+  private readonly deskew: boolean;
+  private readonly pageSkews = new Map<number, number>();
+  private deskewChanged = false;
 
   private viewport: HTMLElement;
   private content: HTMLDivElement;
@@ -158,6 +163,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.pageGap = options.pageGap ?? DEFAULT_PAGE_GAP;
     this.spreadGap = options.spreadGap ?? DEFAULT_SPREAD_GAP;
     this.detailDpi = this.state.detailDpi;
+    this.deskew = options.deskew === true;
     this.currentBucketDpi = this.detailDpi;
     this.baseScale = this.state.zoom;
 
@@ -180,7 +186,9 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     const slots = () => pool?.getViewerSlots() ?? sharedSlots;
     this.scheduler = new ProgressiveRasterScheduler({
       slots,
-      render: (slot, task, signal) => pool ? pool.tryRenderForViewer(slot, task) : this.renderRaster(task, signal),
+      render: (slot, task, signal) => pool
+        ? pool.tryRenderForViewer(slot, task, task.kind === 'preview' && this.shouldDetectSkew(task.pageIndex))
+        : this.renderRaster(task, signal),
       has: (task) => (task.kind === 'preview' ? this.previewCache : this.detailCache).has(task.key),
       canPrefetch: (pageIndex, anchor, bytes) => this.canPrefetch(pageIndex, anchor, bytes),
       cache: (task, raster, anchor) => this.storeRaster(task, raster, anchor),
@@ -388,44 +396,81 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     if (Math.abs(end.x - start.x) < minSize || Math.abs(end.y - start.y) < minSize) {
       throw new PdfGpuCaptureError('capture-too-small', `capture region must be at least ${minSize}x${minSize}px`);
     }
-    const page = findPageAtViewportPoint(this.layout, start, this.viewport.scrollTop);
-    const endPage = findPageAtViewportPoint(this.layout, end, this.viewport.scrollTop);
+    const scrollTop = this.viewport.scrollTop;
+    const page = findPageAtViewportPoint(this.layout, start, scrollTop);
+    const endPage = findPageAtViewportPoint(this.layout, end, scrollTop);
     if (!page || !endPage || page.index !== endPage.index) throw new PdfGpuCaptureError('invalid-coordinates', 'capture region must stay within one page');
     const manifestPage = this.manifest?.pages[page.index];
     if (!manifestPage) throw new PdfGpuCaptureError('invalid-coordinates', 'page is not available');
     const dpi = Math.max(this.detailDpi, 192);
-    const rect = screenRectToAbsoluteRect(page, start, end, this.viewport.scrollTop, manifestPage.widthPts, manifestPage.heightPts);
+    const { widthPts, heightPts } = manifestPage;
+    const displayRect = screenRectToAbsoluteRect(page, start, end, scrollTop, widthPts, heightPts);
+    const skew = this.pageSkews.get(page.index);
+    const rotation = skew ? pageRotation(page, scrollTop, skew) : undefined;
+    const selection = pageRectToViewportRect(page, viewportToPageRect(page, start, end, scrollTop), scrollTop);
+    const source = rotation ? sourceBounds(rotation, selection) : selection;
+    const rect = rotation ? screenRectToAbsoluteRect(
+      page, { x: source.left, y: source.top },
+      { x: source.left + source.width, y: source.top + source.height }, scrollTop, widthPts, heightPts,
+    ) : displayRect;
     if (rect.width <= 0 || rect.height <= 0) throw new PdfGpuCaptureError('invalid-coordinates', 'capture region is empty');
     if (this.state.renderQuality === 'preview') throw new PdfGpuCaptureError('high-resolution-not-ready', 'high-resolution page is still loading');
     const scale = dpi / 72;
+    const generation = this.loadGeneration;
     const raster = await this.engine.renderPreview({ pageIndex: page.index, dpi, signal: options.signal });
-    if (options.signal?.aborted) throw new DOMException('capture aborted', 'AbortError');
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(rect.width * scale));
-    canvas.height = Math.max(1, Math.round(rect.height * scale));
-    const context = canvas.getContext('2d');
-    if (!context) throw new PdfGpuCaptureError('high-resolution-not-ready', 'capture canvas is unavailable');
-    context.fillStyle = '#ffffff';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    // Sample the source in the raster's own pixel space. A provider is not
-    // guaranteed to honour the requested dpi (the bundled demo server always
-    // returns a 96 DPI preview), so the source rectangle is derived from the
-    // raster's actual size per PDF point, not from `dpi`. Using `dpi` here
-    // cropped the wrong region whenever the two differed.
-    const { sx, sy, sw, sh } = captureSourceRect(rect, raster, manifestPage.widthPts, manifestPage.heightPts);
-    context.drawImage(raster.source as CanvasImageSource, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/png');
-    return { pageIndex: page.index, rect, imageBase64: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/png', quality: 'high-resolution', dpi };
+    try {
+      if (options.signal?.aborted || this.disposed || generation !== this.loadGeneration) {
+        throw new DOMException('capture aborted', 'AbortError');
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(displayRect.width * scale));
+      canvas.height = Math.max(1, Math.round(displayRect.height * scale));
+      const context = canvas.getContext('2d');
+      if (!context) throw new PdfGpuCaptureError('high-resolution-not-ready', 'capture canvas is unavailable');
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      if (rotation) {
+        context.scale(canvas.width / selection.width, canvas.height / selection.height);
+        context.translate(-selection.left, -selection.top);
+        context.translate(rotation.centerX, rotation.centerY);
+        context.rotate(rotation.radians);
+        context.translate(-rotation.centerX, -rotation.centerY);
+        context.drawImage(raster.source, page.left, page.top - scrollTop, page.width, page.height);
+      } else {
+        // Providers may return a raster at a different DPI than requested.
+        const { sx, sy, sw, sh } = captureSourceRect(rect, raster, widthPts, heightPts);
+        context.drawImage(raster.source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      }
+      const dataUrl = canvas.toDataURL('image/png');
+      return { pageIndex: page.index, rect, imageBase64: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/png', quality: 'high-resolution', dpi };
+    } finally {
+      if (typeof ImageBitmap !== 'undefined' && raster.source instanceof ImageBitmap) raster.source.close();
+    }
+  }
+
+  getPageTransform(pageIndex: number) {
+    const page = this.layout.pagePositions[pageIndex];
+    const source = this.manifest?.pages[pageIndex];
+    if (!page || !source || source.widthPts <= 0 || source.heightPts <= 0) return undefined;
+    return pageTransform(page, source.widthPts, source.heightPts, this.viewport.scrollTop, this.pageSkews.get(pageIndex) ?? 0);
   }
 
   projectOverlays(overlays: PdfGpuOverlayItem[]): PdfGpuOverlayProjection[] {
-    return projectOverlaysForVisiblePages(
+    const scrollTop = this.viewport.scrollTop;
+    const projections = projectOverlaysForVisiblePages(
       this.layout,
       overlays,
       this.state.visiblePages,
-      this.viewport.scrollTop,
+      scrollTop,
       this.manifest?.pages.map((page) => ({ width: page.widthPts, height: page.heightPts })) ?? [],
     );
+    if (!this.deskew) return projections;
+    return projections.map((projection) => {
+      const skew = this.pageSkews.get(projection.pageIndex);
+      if (!skew) return projection;
+      const { radians, centerX, centerY } = pageRotation(this.layout.pagePositions[projection.pageIndex], scrollTop, skew);
+      return { ...projection, rotation: { radians, centerX, centerY } };
+    });
   }
 
   getState(): PdfGpuViewerState {
@@ -468,6 +513,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.engine.dispose();
     this.previewCache.clear();
     this.detailCache.clear();
+    this.pageSkews.clear();
+    this.deskewChanged = false;
     this.clearShells();
     this.manifest = null;
     this.state = {
@@ -512,6 +559,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.loadReadyAnimationRunning = false;
     this.previewCache.clear();
     this.detailCache.clear();
+    this.pageSkews.clear();
+    this.deskewChanged = false;
     this.clearShells();
     this.manifest = null;
     this.state.loading = true;
@@ -659,7 +708,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       if (!page || !source) return [];
       const width = Math.max(1, Math.round(source.widthPts * dpi / 72));
       const height = Math.max(1, Math.round(source.heightPts * dpi / 72));
-      return visibleDetailTiles(page, bounds, dpi, scale, width, height);
+      return visibleDetailTiles(page, sourceViewport(page, bounds, this.pageSkews.get(index) ?? 0), dpi, scale, width, height);
     });
   }
 
@@ -671,9 +720,13 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     }
     if (generation !== this.loadGeneration) throw new DOMException('render aborted', 'AbortError');
     const { pageIndex, dpi } = task;
-    if (task.kind === 'preview') return this.engine.renderPreview({ pageIndex, dpi, signal });
+    if (task.kind === 'preview') return this.engine.renderPreview({ pageIndex, dpi, signal, detectSkew: this.shouldDetectSkew(pageIndex) });
     const { tileX, tileY, tileWidth, tileHeight } = task;
     return this.engine.renderTile({ pageIndex, dpi, tileX, tileY, tileWidth, tileHeight, signal });
+  }
+
+  private shouldDetectSkew(pageIndex: number): boolean {
+    return this.deskew && !this.pageSkews.has(pageIndex);
   }
 
   private previewKeepKeys(pageIndex?: number, anchor?: number): Set<string> {
@@ -697,7 +750,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     for (const entry of this.detailCache.values()) {
       if (entry.dpi !== this.currentBucketDpi || !this.visiblePages.includes(entry.pageIndex)) continue;
       const page = this.layout.pagePositions[entry.pageIndex];
-      if (page && detailTileVisible(entry, page, bounds, scale)) keep.add(entry.key);
+      if (page && detailTileVisible(entry, page, sourceViewport(page, bounds, this.pageSkews.get(entry.pageIndex) ?? 0), scale)) keep.add(entry.key);
     }
     return keep;
   }
@@ -708,6 +761,15 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     const cache = isPreview ? this.previewCache : this.detailCache;
     const keep = isPreview ? this.previewKeepKeys(task.pageIndex, prefetchAnchor) : this.detailKeepKeys(this.viewportBounds());
     if ((!isPreview || prefetchAnchor !== undefined) && !cache.canFit(raster.width * raster.height * 4, keep)) return false;
+    if (isPreview && this.shouldDetectSkew(task.pageIndex)) {
+      const degrees = raster.skewDegrees ?? 0;
+      const skew = Math.abs(degrees) >= MIN_DESKEW_DEGREES && Math.abs(degrees) <= 3 ? degrees : 0;
+      this.pageSkews.set(task.pageIndex, skew);
+      if (skew) {
+        this.deskewChanged = true;
+        this.scheduler.invalidateDetailTiles();
+      }
+    }
     keep.add(task.key);
     cache.set({
       key: task.key,
@@ -810,7 +872,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       if (!visibleSet.has(entry.pageIndex)) continue;
       if (entry.dpi !== this.currentBucketDpi) continue;
       const page = this.layout.pagePositions[entry.pageIndex];
-      if (!page || !detailTileVisible(entry, page, bounds, sourceScale)) continue;
+      if (!page || !detailTileVisible(entry, page, sourceViewport(page, bounds, this.pageSkews.get(entry.pageIndex) ?? 0), sourceScale)) continue;
       const pageEntries = detailByPage.get(entry.pageIndex);
       if (pageEntries) pageEntries.push(entry);
       else detailByPage.set(entry.pageIndex, [entry]);
@@ -821,21 +883,38 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       if (!page) continue;
 
       const pageLeft = page.left;
+      const skew = this.pageSkews.get(pageIndex);
+      const rotation = skew ? pageRotation(page, viewportTop, skew) : undefined;
       const preview = this.previewCache.get(previewTask(pageIndex).key);
 
       if (preview) {
         tiles.push({
           source: preview.source,
-          left: Math.round(pageLeft),
-          top: Math.round(page.top - viewportTop),
-          width: Math.round(page.width),
-          height: Math.round(page.height)
+          left: rotation ? pageLeft : Math.round(pageLeft),
+          top: rotation ? rotation.clip.top : Math.round(page.top - viewportTop),
+          width: rotation ? page.width : Math.round(page.width),
+          height: rotation ? page.height : Math.round(page.height),
+          rotation,
         });
       }
 
       const detail = detailByPage.get(pageIndex);
       for (const entry of detail ?? []) {
         const scale = 1 / sourceScale;
+        const source = this.manifest?.pages[pageIndex];
+        if (rotation && source) {
+          const scaleX = page.width / Math.max(1, Math.round(source.widthPts * entry.dpi / 72));
+          const scaleY = page.height / Math.max(1, Math.round(source.heightPts * entry.dpi / 72));
+          tiles.push({
+            source: entry.source,
+            left: pageLeft + entry.tileX * scaleX,
+            top: rotation.clip.top + entry.tileY * scaleY,
+            width: entry.width * scaleX,
+            height: entry.height * scaleY,
+            rotation,
+          });
+          continue;
+        }
         tiles.push({
           source: entry.source,
           left: Math.round(pageLeft + entry.tileX * scale),
@@ -1149,7 +1228,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     // renderCycle calls this on every animation frame while scrolling. Skip
     // listeners when nothing observable changed, so a React consumer does not
     // re-render the whole app once per frame with an identical state.
-    if (this.snapshot && sameViewerState(this.snapshot, next)) return;
+    if (!this.deskewChanged && this.snapshot && sameViewerState(this.snapshot, next)) return;
+    this.deskewChanged = false;
     this.snapshot = next;
     this.listeners.forEach((listener) => listener(this.snapshot));
   }

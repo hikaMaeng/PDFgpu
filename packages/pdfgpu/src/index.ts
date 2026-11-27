@@ -21,6 +21,7 @@ import type {
   PdfGpuCaptureController,
   PdfGpuAbsoluteRect,
   PdfGpuScreenPoint,
+  PdfGpuPageTransform,
   PdfGpuCaptureError,
   PdfGpuCaptureErrorCode,
   PdfGpuOverlayItem,
@@ -57,6 +58,7 @@ export {
   type PdfGpuViewerController,
   type PdfGpuViewerOptions,
   type PdfGpuViewerState,
+  type PdfGpuPageTransform,
   type PdfGpuSpreadPairing
   , type PdfGpuCaptureResult
   , type PdfGpuCaptureController

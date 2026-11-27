@@ -59,6 +59,7 @@ export default function App() {
         container: viewerRef.current,
         provider,
         providerKind: providerMode,
+        deskew: providerMode === 'in-memory',
         initialZoom: 1,
         minZoom: 0.25,
         maxZoom: 5,

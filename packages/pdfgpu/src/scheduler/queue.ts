@@ -18,6 +18,7 @@ export type DetailTask = {
 export type RasterTask = PreviewTask | DetailTask;
 
 export interface ViewportBounds {
+  left?: number;
   top: number;
   width: number;
   height: number;
@@ -42,7 +43,9 @@ export function detailTileVisible(
 ): boolean {
   const left = page.left + tile.tileX / sourceScale;
   const top = page.top + tile.tileY / sourceScale;
-  return left < viewport.width && left + tile.tileWidth / sourceScale > 0
+  const viewportLeft = viewport.left ?? 0;
+  return viewport.width > 0 && viewport.height > 0
+    && left < viewportLeft + viewport.width && left + tile.tileWidth / sourceScale > viewportLeft
     && top < viewport.top + viewport.height && top + tile.tileHeight / sourceScale > viewport.top;
 }
 
@@ -55,9 +58,10 @@ export function visibleDetailTiles(
   rasterWidth: number,
   rasterHeight: number,
 ): DetailTask[] {
-  const left = Math.max(0, -page.left) * sourceScale;
+  const viewportLeft = viewport.left ?? 0;
+  const left = Math.max(0, viewportLeft - page.left) * sourceScale;
   const top = Math.max(0, viewport.top - page.top) * sourceScale;
-  const right = Math.min(rasterWidth, Math.min(page.width, viewport.width - page.left) * sourceScale);
+  const right = Math.min(rasterWidth, Math.min(page.width, viewportLeft + viewport.width - page.left) * sourceScale);
   const bottom = Math.min(rasterHeight, Math.min(page.height, viewport.top + viewport.height - page.top) * sourceScale);
   if (left >= right || top >= bottom) return [];
 

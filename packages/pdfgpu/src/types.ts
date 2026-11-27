@@ -10,6 +10,8 @@ export interface PdfRasterResult {
   dpi: number;
   pageIndex: number;
   kind: 'preview' | 'detail';
+  /** Estimated clockwise rotation in the original preview. Zero also represents insufficient scan evidence. */
+  skewDegrees?: number;
   tileX?: number;
   tileY?: number;
   tileWidth?: number;
@@ -34,6 +36,8 @@ export interface PdfPreviewRenderRequest {
   pageIndex: number;
   /** Optional full-page raster DPI used by deterministic capture flows. */
   dpi?: number;
+  /** Request scan skew measurement as preview metadata. The raster pixels stay in source coordinates. */
+  detectSkew?: boolean;
   signal?: AbortSignal;
 }
 
@@ -124,6 +128,8 @@ export interface PdfGpuViewerOptions {
   detailDpi?: number;
   /** Initial WebGPU page color settings. */
   colorAdjustments?: PdfGpuColorAdjustments;
+  /** Correct small skew on PDFium scan pages as their previews arrive. Defaults to false. */
+  deskew?: boolean;
 }
 
 export interface PdfGpuViewerState {
@@ -175,6 +181,8 @@ export interface PdfGpuViewerController extends PdfGpuCaptureController {
   fitHeight(): void;
   fitPage(): void;
   scrollToPage(index: number): void;
+  /** Maps top-left-origin, display-oriented PDF points to viewport CSS pixels. */
+  getPageTransform(pageIndex: number): PdfGpuPageTransform | undefined;
   projectOverlays(overlays: PdfGpuOverlayItem[]): PdfGpuOverlayProjection[];
   getState(): PdfGpuViewerState;
   subscribe(listener: (state: PdfGpuViewerState) => void): () => void;
@@ -183,6 +191,15 @@ export interface PdfGpuViewerController extends PdfGpuCaptureController {
 
 export type PdfGpuAbsoluteRect = { x: number; y: number; width: number; height: number };
 export type PdfGpuScreenPoint = { x: number; y: number };
+/** CSS/Canvas affine matrix: x' = a*x + c*y + e, y' = b*x + d*y + f. */
+export interface PdfGpuPageTransform {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  e: number;
+  f: number;
+}
 
 export type PdfGpuCaptureErrorCode = 'high-resolution-not-ready' | 'invalid-coordinates' | 'capture-too-small';
 
@@ -221,6 +238,8 @@ export interface PdfGpuOverlayProjection {
   top: number;
   width: number;
   height: number;
+  /** Apply this rotation to the projected rectangle around the given viewport point. */
+  rotation?: { radians: number; centerX: number; centerY: number };
   borderColor: string;
   fillColor?: string;
   fillOpacity?: number;

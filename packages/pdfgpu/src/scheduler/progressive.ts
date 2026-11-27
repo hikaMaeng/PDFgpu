@@ -115,6 +115,10 @@ export class ProgressiveRasterScheduler {
     return this.failedPreviews.has(pageIndex);
   }
 
+  invalidateDetailTiles(): void {
+    this.tiles = undefined;
+  }
+
   pump = (): void => {
     const view = this.view;
     if (this.pumping || !view?.visiblePages.length) return;

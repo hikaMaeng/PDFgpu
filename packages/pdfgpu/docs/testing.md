@@ -79,6 +79,9 @@ tarball의 `files` 목록에는 `dist`, 문서, PDFium vendor 자산만 포함�
 - `tests/playwright/pdfgpu-color-adjustments.spec.js`는 공개 뷰어 API를 통해 WebGPU의
   preview/detail 픽셀, 페이지 바깥 배경, 원본 캡처, 설정 유지와 Canvas 2D 경로를 확인합니다.
   코어 빌드 후 실행하며, `PDFGPU_REQUIRE_WEBGPU=1`이면 WebGPU 어댑터가 없는 환경에서 실패합니다.
+- `tests/playwright/pdfgpu-deskew.spec.js`는 자체 Vite 서버에서 반대 방향으로 기운 이미지 PDF를
+  제공합니다. WebGPU와 Canvas 2D, DPR 2에서 프리뷰와 확대 화면의 본문 기울기, 캡처 PNG,
+  북마크 좌표, 수평 페이지, 페이지당 검출 요청 횟수를 확인합니다.
 - 실제 키 입력으로 single/spread 페이지 모드의 PageDown/PageUp/화살표 이동(스프레드는
   1, 2, 4, 6 착지), continuous 모드에서 키를 가로채지 않음, 상태의 Visible 목록이 뷰어와
   겹치는 shell과 같음을 확인 (`tests/playwright/pdfgpu-navigation.spec.js`). 리듀서 단위

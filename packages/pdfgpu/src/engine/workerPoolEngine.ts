@@ -184,19 +184,19 @@ export class WorkerPoolPdfEngine implements PdfDocumentEngine {
     return () => { this.slotListeners.delete(listener); };
   }
 
-  tryRenderForViewer(id: number, task: RasterTask): Promise<PdfRasterResult> | undefined {
+  tryRenderForViewer(id: number, task: RasterTask, detectSkew = false): Promise<PdfRasterResult> | undefined {
     const slot = this.slots[id];
     if (!slot || !this.slotAvailable(slot)) return;
     this.assertPage(task.pageIndex);
     const { pageIndex, dpi } = task;
-    if (task.kind === 'preview') return this.renderOn(slot, { type: 'preview', pageIndex, dpi });
+    if (task.kind === 'preview') return this.renderOn(slot, { type: 'preview', pageIndex, dpi, detectSkew });
     const { tileX, tileY, tileWidth, tileHeight } = task;
     return this.renderOn(slot, this.tileRequest({ pageIndex, dpi, tileX, tileY, tileWidth, tileHeight }));
   }
 
   async renderPreview(request: PdfPreviewRenderRequest): Promise<PdfRasterResult> {
     this.assertPage(request.pageIndex);
-    return this.render({ type: 'preview', pageIndex: request.pageIndex, dpi: request.dpi }, request.signal);
+    return this.render({ type: 'preview', pageIndex: request.pageIndex, dpi: request.dpi, detectSkew: request.detectSkew }, request.signal);
   }
 
   async renderTile(request: PdfTileRenderRequest): Promise<PdfRasterResult> {

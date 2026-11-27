@@ -31,6 +31,25 @@ function vertexData(tile, frameWidth, frameHeight) {
     const y0 = tile.top;
     const x1 = tile.left + tile.width;
     const y1 = tile.top + tile.height;
+    if (tile.rotation) {
+        const { cos, sin, centerX, centerY } = tile.rotation;
+        const dx = x0 - centerX;
+        const dy = y0 - centerY;
+        const left = (centerX + dx * cos - dy * sin) * 2 / frameWidth - 1;
+        const top = 1 - (centerY + dx * sin + dy * cos) * 2 / frameHeight;
+        const acrossX = tile.width * cos * 2 / frameWidth;
+        const acrossY = -tile.width * sin * 2 / frameHeight;
+        const downX = -tile.height * sin * 2 / frameWidth;
+        const downY = -tile.height * cos * 2 / frameHeight;
+        return new Float32Array([
+            left, top, 0, 0,
+            left + acrossX, top + acrossY, 1, 0,
+            left + downX, top + downY, 0, 1,
+            left + downX, top + downY, 0, 1,
+            left + acrossX, top + acrossY, 1, 0,
+            left + acrossX + downX, top + acrossY + downY, 1, 1,
+        ]);
+    }
     const cx0 = x0 / frameWidth * 2 - 1;
     const cy0 = 1 - y0 / frameHeight * 2;
     const cx1 = x1 / frameWidth * 2 - 1;
@@ -325,7 +344,7 @@ export class PageRenderer {
             if (!bindGroup)
                 continue;
             vertices.set(vertexData(tile, frame.width, frame.height), vertexCursor * VERTEX_STRIDE);
-            drawable.push({ bindGroup, firstVertex: vertexCursor });
+            drawable.push({ bindGroup, firstVertex: vertexCursor, clip: tile.rotation?.clip });
             vertexCursor += 6;
         }
         const vertexBuffer = vertexCursor > 0
@@ -358,7 +377,21 @@ export class PageRenderer {
         if (vertexBuffer) {
             pass.setBindGroup(1, this.colorBindGroup);
             pass.setVertexBuffer(0, vertexBuffer);
+            let clip;
+            let outside = false;
             for (const item of drawable) {
+                if (item.clip !== clip) {
+                    clip = item.clip;
+                    const left = clip ? Math.max(0, Math.round(clip.left)) : 0;
+                    const top = clip ? Math.max(0, Math.round(clip.top)) : 0;
+                    const right = clip ? Math.min(frame.width, Math.round(clip.left + clip.width)) : frame.width;
+                    const bottom = clip ? Math.min(frame.height, Math.round(clip.top + clip.height)) : frame.height;
+                    outside = left >= right || top >= bottom;
+                    if (!outside)
+                        pass.setScissorRect(left, top, right - left, bottom - top);
+                }
+                if (outside)
+                    continue;
                 pass.setBindGroup(0, item.bindGroup);
                 pass.draw(6, 1, item.firstVertex);
             }
@@ -468,9 +501,24 @@ export class PageRenderer {
             this.frameContext.fillStyle = '#fff';
             this.frameContext.fillRect(0, 0, frame.width, frame.height);
         }
-        for (const tile of frame.tiles) {
-            this.frameContext?.drawImage(tile.source, tile.left, tile.top, tile.width, tile.height);
-        }
+        const ctx = this.frameContext;
+        if (ctx)
+            for (const tile of frame.tiles) {
+                const rotation = tile.rotation;
+                if (rotation) {
+                    ctx.save();
+                    const { left, top, width, height } = rotation.clip;
+                    ctx.beginPath();
+                    ctx.rect(left, top, width, height);
+                    ctx.clip();
+                    ctx.translate(rotation.centerX, rotation.centerY);
+                    ctx.rotate(rotation.radians);
+                    ctx.translate(-rotation.centerX, -rotation.centerY);
+                }
+                ctx.drawImage(tile.source, tile.left, tile.top, tile.width, tile.height);
+                if (rotation)
+                    ctx.restore();
+            }
         const context2d = canvas.getContext('2d');
         if (!context2d)
             throw new Error('2d context unavailable');

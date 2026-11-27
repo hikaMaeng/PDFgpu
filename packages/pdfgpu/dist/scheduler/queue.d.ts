@@ -18,6 +18,7 @@ export type DetailTask = {
 };
 export type RasterTask = PreviewTask | DetailTask;
 export interface ViewportBounds {
+    left?: number;
     top: number;
     width: number;
     height: number;

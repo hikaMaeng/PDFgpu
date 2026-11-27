@@ -52,6 +52,7 @@ export declare class ProgressiveRasterScheduler {
     reset(): void;
     update(view: Viewport): void;
     previewFailed(pageIndex: number): boolean;
+    invalidateDetailTiles(): void;
     pump: () => void;
     private available;
     private needs;
