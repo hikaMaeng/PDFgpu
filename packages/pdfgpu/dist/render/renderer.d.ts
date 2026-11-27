@@ -15,6 +15,8 @@ export type Frame = {
     colorAdjustments?: PdfGpuColorAdjustmentState;
 };
 export declare class PageRenderer {
+    private readonly transparentBackground;
+    constructor(transparentBackground?: boolean);
     private _backend;
     private initError;
     private isInitialized;

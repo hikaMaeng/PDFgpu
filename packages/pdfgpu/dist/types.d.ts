@@ -105,6 +105,8 @@ export interface PdfGpuViewerOptions {
     pageGap?: number;
     spreadGap?: number;
     detailDpi?: number;
+    /** Expose the container background outside the PDF pages. Defaults to false. */
+    transparentBackground?: boolean;
     /** Initial WebGPU page color settings. */
     colorAdjustments?: PdfGpuColorAdjustments;
     /** Correct small skew on PDFium scan pages as their previews arrive. Defaults to false. */

@@ -118,6 +118,8 @@ function vertexData(tile: RenderedTile, frameWidth: number, frameHeight: number)
 }
 
 export class PageRenderer {
+  constructor(private readonly transparentBackground = false) {}
+
   private _backend: 'webgpu' | 'unsupported' | 'error' = 'unsupported';
   private initError = '';
   private isInitialized = false;
@@ -217,7 +219,7 @@ export class PageRenderer {
         device: this.device,
         format,
         usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_DST,
-        alphaMode: 'opaque'
+        alphaMode: this.transparentBackground ? 'premultiplied' : 'opaque'
       });
 
       this.sampler = this.device.createSampler({
@@ -436,7 +438,7 @@ export class PageRenderer {
       colorAttachments: [
         {
           view: this.context.getCurrentTexture().createView(),
-          clearValue: { r: 1, g: 1, b: 1, a: 1 },
+          clearValue: this.transparentBackground ? [0, 0, 0, 0] : [1, 1, 1, 1],
           loadOp: 'clear',
           storeOp: 'store'
         }
@@ -571,8 +573,7 @@ export class PageRenderer {
 
     composed.width = Math.max(1, frame.width);
     composed.height = Math.max(1, frame.height);
-    if (this.frameContext) {
-      this.frameContext.clearRect(0, 0, frame.width, frame.height);
+    if (this.frameContext && !this.transparentBackground) {
       this.frameContext.fillStyle = '#fff';
       this.frameContext.fillRect(0, 0, frame.width, frame.height);
     }
@@ -657,7 +658,7 @@ export class PageRenderer {
         @fragment
         fn fragmentMain(in: VertexOut) -> @location(0) vec4f {
           let texel = textureSample(pageTexture, pageSampler, in.uv);
-          return vec4f(adjustColor(texel.rgb), texel.a);
+          return vec4f(adjustColor(texel.rgb), 1.0);
         }
       `
     });

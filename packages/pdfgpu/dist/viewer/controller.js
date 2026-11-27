@@ -228,7 +228,7 @@ class PdfGpuViewerControllerImpl {
         this.viewport = options.container;
         this.content = document.createElement('div');
         this.canvas = document.createElement('canvas');
-        this.renderer = new PageRenderer();
+        this.renderer = new PageRenderer(options.transparentBackground);
         // GPU texture lifetime follows raster lifetime: whenever a raster leaves
         // the cache, the texture uploaded from it is destroyed in the same step.
         const onRelease = (source) => this.renderer.releaseTexture(source);

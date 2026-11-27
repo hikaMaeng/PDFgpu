@@ -47,6 +47,7 @@
   - `options.scrollMode`: `'continuous' | 'page'`
   - `options.detailDpi`: detail tile 래스터 요청 DPI입니다. `144..384` 범위에서 48 DPI 단위로 정규화됩니다.
   - `options.colorAdjustments`: 초기 페이지 표시 색상입니다. `invert` 기본값은 `false`, `brightness` 기본값은 `0`입니다.
+  - `options.transparentBackground`: 페이지 사이와 바깥을 투명하게 렌더링해 컨테이너 배경을 표시합니다. 기본값은 `false`입니다.
   - `options.deskew`: PDFium 스캔 페이지의 작은 기울기를 표시할 때 자동 보정합니다. 기본값은 `false`입니다.
   - 공개 메서드:
     - `load(source)`
