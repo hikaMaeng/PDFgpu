@@ -47,15 +47,19 @@ function createCountingGpu(log) {
     createCommandEncoder: () => {
       log.createCommandEncoder += 1;
       return {
-        beginRenderPass: () => ({
-          setPipeline: () => {},
-          setBindGroup: (slot, group) => { log.setBindGroup.push(group); },
-          setVertexBuffer: () => { log.setVertexBuffer += 1; },
-          draw: (count, instances, firstVertex) => {
-            log.draws.push({ count, instances, firstVertex });
-          },
-          end: () => {}
-        }),
+        beginRenderPass: (descriptor) => {
+          log.loadOps.push(descriptor.colorAttachments[0].loadOp);
+          return {
+            setPipeline: () => {},
+            setBindGroup: (slot, group) => { log.setBindGroup.push(group); },
+            setVertexBuffer: () => { log.setVertexBuffer += 1; },
+            draw: (count, instances, firstVertex) => {
+              log.draws.push({ count, instances, firstVertex });
+            },
+            end: () => {},
+          };
+        },
+        copyTextureToTexture: () => { log.copies += 1; },
         finish: () => ({})
       };
     },
@@ -108,6 +112,8 @@ function newLog() {
     writeBuffer: 0,
     colorWrites: [],
     submit: 0,
+    copies: 0,
+    loadOps: [],
     setVertexBuffer: 0,
     setBindGroup: [],
     draws: [],
@@ -182,6 +188,31 @@ function expectedVertices(tile, frameWidth, frameHeight) {
 }
 
 describe('webgpu per-frame allocations', () => {
+  it('draws only newly added detail quads into the retained surface', async () => {
+    await withCountingGpu(async (renderer, log) => {
+      const canvas = fakeCanvas();
+      const frame = tiledFrame(4);
+      const tiles = frame.tiles.map((tile, index) => ({ ...tile, detail: index !== 0 }));
+      renderer.render(canvas, { ...frame, tiles: tiles.slice(0, 2), appendDetail: true });
+      assert.equal(log.draws.length, 2);
+
+      renderer.render(canvas, { ...frame, tiles: tiles.slice(0, 3), appendDetail: true });
+      assert.equal(log.draws.length, 3);
+      assert.deepEqual(log.loadOps, ['clear', 'load']);
+      assert.equal(log.copies, 2);
+
+      renderer.render(canvas, { ...frame, tiles: tiles.slice(0, 3), appendDetail: true });
+      assert.equal(log.submit, 2);
+
+      renderer.render(canvas, { ...frame, tiles: tiles.slice(0, 3) });
+      assert.equal(log.draws.length, 6);
+      assert.equal(log.copies, 2);
+      renderer.render(canvas, { ...frame, tiles, appendDetail: true });
+      assert.equal(log.draws.length, 10);
+      assert.deepEqual(log.loadOps, ['clear', 'load', 'clear', 'clear']);
+      assert.equal(log.copies, 3);
+    });
+  });
   it('does not grow allocations as frames accumulate', async () => {
     await withCountingGpu(async (renderer, log) => {
       const frame = tiledFrame(12);

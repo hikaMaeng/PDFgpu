@@ -7,16 +7,21 @@ export type RenderedTile = {
     width: number;
     height: number;
     rotation?: PageRotation;
+    detail?: boolean;
 };
 export type Frame = {
     width: number;
     height: number;
     tiles: RenderedTile[];
     colorAdjustments?: PdfGpuColorAdjustmentState;
+    /** Only visible detail tiles changed and the previously composited pixels still match. */
+    appendDetail?: boolean;
 };
+declare function scheduleRecovery(callback: () => void, delay: number): () => void;
 export declare class PageRenderer {
     private readonly transparentBackground;
-    constructor(transparentBackground?: boolean);
+    private readonly scheduleDeviceRecovery;
+    constructor(transparentBackground?: boolean, scheduleDeviceRecovery?: typeof scheduleRecovery);
     private _backend;
     private initError;
     private isInitialized;
@@ -42,6 +47,9 @@ export declare class PageRenderer {
     private canvasBoundToWebGpu;
     private disposed;
     private recoveryGeneration;
+    private recoveryAttempts;
+    private deviceOpenedAt;
+    private cancelRecovery?;
     private loggedUndrawable;
     /** Reports loss and the outcome of device recovery to the viewer. */
     onBackendChange: ((backend: PdfGpuBackend) => void) | null;
@@ -76,6 +84,8 @@ export declare class PageRenderer {
      */
     private vertexBuffer;
     private vertexBufferBytes;
+    private retainedFrame?;
+    private retainFailed;
     init(canvas: HTMLCanvasElement): Promise<'webgpu' | 'unsupported' | 'error'>;
     render(canvas: HTMLCanvasElement, frame: Frame): void;
     get state(): 'webgpu' | 'unsupported' | 'error';
@@ -103,6 +113,8 @@ export declare class PageRenderer {
     private watchDeviceLoss;
     dispose(): void;
     private renderWebGpu;
+    private getRetainedFrame;
+    private releaseRetainedFrame;
     private getOrCreateTexture;
     /**
      * Bind group for `entry`, built once per (texture, pipeline) pair.
@@ -129,3 +141,4 @@ export declare class PageRenderer {
     private getFrameCanvas;
     private createPipeline;
 }
+export {};

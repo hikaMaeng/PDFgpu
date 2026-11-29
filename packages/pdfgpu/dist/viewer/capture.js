@@ -1,3 +1,15 @@
+export function captureTile(pageIndex, dpi, rect, pageWidthPts, pageHeightPts, signal) {
+    const scale = dpi / 72;
+    const width = Math.max(1, Math.round(pageWidthPts * scale));
+    const height = Math.max(1, Math.round(pageHeightPts * scale));
+    const { sx, sy, sw, sh } = captureSourceRect(rect, { width, height }, pageWidthPts, pageHeightPts);
+    // Keep one adjacent pixel for the canvas sampler, including under deskew rotation.
+    const tileX = Math.max(0, Math.floor(sx) - 1);
+    const tileY = Math.max(0, Math.floor(sy) - 1);
+    const tileWidth = Math.min(width, Math.ceil(sx + sw) + 1) - tileX;
+    const tileHeight = Math.min(height, Math.ceil(sy + sh) + 1) - tileY;
+    return { pageIndex, dpi, tileX, tileY, tileWidth, tileHeight, signal };
+}
 /**
  * Source rectangle, in the raster's own pixels, for a capture region given in
  * PDF points.

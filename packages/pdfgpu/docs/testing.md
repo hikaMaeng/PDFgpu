@@ -41,7 +41,9 @@ npm run verify:release-contract
 npm run test -w packages/pdfgpu
 ```
 
-현재 core unit test는 66개입니다. 배포 리포트 파서 테스트 3개는 저장소 루트의
+혼합 높이 스프레드, 데이터 도착과 크기 변경의 RAF 병합, 상세 타일만 그리는 WebGPU 패스,
+같은 스냅샷에서 좌표를 갱신하는 구독, GPU 복구 횟수, 문서 다운로드 취소를 검증합니다.
+GPU 호출과 워커는 테스트에서 흉내 냅니다. 배포 리포트 파서 테스트 3개는 저장소 루트의
 `tests/scripts/deploy-report.test.mjs`에 있습니다(`node --test tests/scripts/*.test.mjs`).
 
 WebGPU 경로는 Playwright 컨테이너에서 `backend: unsupported`로 떨어집니다.

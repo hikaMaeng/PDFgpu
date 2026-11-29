@@ -1,4 +1,5 @@
 import { DEFAULT_COLOR_ADJUSTMENTS, sameColorAdjustments } from './colorAdjustments.js';
+const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
 const GPU_TEXTURE_USAGE_COPY_DST = 0x02;
 const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
 const GPU_TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
@@ -6,6 +7,13 @@ const GPU_BUFFER_USAGE_COPY_DST = 0x08;
 const GPU_BUFFER_USAGE_VERTEX = 0x20;
 const GPU_BUFFER_USAGE_UNIFORM = 0x40;
 const VERTEX_STRIDE = 4;
+const DEVICE_RETRY_DELAYS = [0, 100, 250];
+const DEVICE_STABLE_MS = 5000;
+const MAX_RETAINED_FRAME_PIXELS = 4096 * 4096;
+function scheduleRecovery(callback, delay) {
+    const timer = setTimeout(callback, delay);
+    return () => clearTimeout(timer);
+}
 function getNavigatorGpu() {
     if (typeof navigator === 'undefined')
         return null;
@@ -66,8 +74,9 @@ function vertexData(tile, frameWidth, frameHeight, paper = false) {
     ]);
 }
 export class PageRenderer {
-    constructor(transparentBackground = false) {
+    constructor(transparentBackground = false, scheduleDeviceRecovery = scheduleRecovery) {
         this.transparentBackground = transparentBackground;
+        this.scheduleDeviceRecovery = scheduleDeviceRecovery;
         this._backend = 'unsupported';
         this.initError = '';
         this.isInitialized = false;
@@ -94,6 +103,8 @@ export class PageRenderer {
         this.canvasBoundToWebGpu = false;
         this.disposed = false;
         this.recoveryGeneration = 0;
+        this.recoveryAttempts = 0;
+        this.deviceOpenedAt = 0;
         this.loggedUndrawable = false;
         /** Reports loss and the outcome of device recovery to the viewer. */
         this.onBackendChange = null;
@@ -128,6 +139,7 @@ export class PageRenderer {
          */
         this.vertexBuffer = null;
         this.vertexBufferBytes = 0;
+        this.retainFailed = false;
     }
     async init(canvas) {
         if (this.disposed || this.isInitialized)
@@ -180,6 +192,9 @@ export class PageRenderer {
                 entries: [{ binding: 0, resource: { buffer: this.colorUniformBuffer } }]
             });
             this._backend = 'webgpu';
+            this.initError = '';
+            this.retainFailed = false;
+            this.deviceOpenedAt = performance.now();
             console.info('[pdfgpu] webgpu renderer initialized', { format: this.format });
         }
         catch (error) {
@@ -212,6 +227,22 @@ export class PageRenderer {
         }
         if (this._backend === 'webgpu' && this.device && this.context && this.pipeline && this.sampler) {
             try {
+                if (frame.appendDetail && !this.retainFailed && frame.width * frame.height <= MAX_RETAINED_FRAME_PIXELS
+                    && frame.tiles.every((tile) => !tile.rotation)) {
+                    try {
+                        this.renderWebGpu(frame, true);
+                        return;
+                    }
+                    catch (error) {
+                        this.retainFailed = true;
+                        this.releaseRetainedFrame();
+                        console.warn('[pdfgpu] retained frame unavailable; using direct composition', error);
+                    }
+                }
+                if (this.retainedFrame?.width !== frame.width || this.retainedFrame.height !== frame.height)
+                    this.releaseRetainedFrame();
+                else
+                    this.retainedFrame.sources.clear();
                 this.renderWebGpu(frame);
                 return;
             }
@@ -288,9 +319,13 @@ export class PageRenderer {
                 return;
             if (info?.reason === 'destroyed')
                 return;
-            console.warn('[pdfgpu] webgpu device lost; rebuilding', info?.reason, info?.message);
+            if (performance.now() - this.deviceOpenedAt >= DEVICE_STABLE_MS)
+                this.recoveryAttempts = 0;
+            const delay = DEVICE_RETRY_DELAYS[this.recoveryAttempts++];
+            console.warn('[pdfgpu] webgpu device lost', info?.reason, info?.message);
             this.gpuTextures.clear();
             this.gpuBytes = 0;
+            this.retainedFrame = undefined;
             this.vertexBuffer = null;
             this.vertexBufferBytes = 0;
             this.clearColorResources();
@@ -302,22 +337,34 @@ export class PageRenderer {
             this.isInitialized = false;
             this.loggedUndrawable = false;
             const generation = ++this.recoveryGeneration;
+            this.onBackendChange?.(this._backend);
             const canvas = this.targetCanvas;
-            if (canvas) {
+            if (!canvas || delay === undefined || this.disposed)
+                return;
+            const retry = () => {
+                this.cancelRecovery = undefined;
+                if (this.disposed || generation !== this.recoveryGeneration)
+                    return;
                 void this.init(canvas).then(() => {
                     if (this.disposed || generation !== this.recoveryGeneration)
                         return;
                     if (this._backend === 'webgpu')
                         this.onBackendChange?.(this._backend);
                 });
-            }
-            this.onBackendChange?.(this._backend);
+            };
+            if (delay === 0)
+                retry();
+            else
+                this.cancelRecovery = this.scheduleDeviceRecovery(retry, delay);
         });
     }
     dispose() {
         this.disposed = true;
+        this.cancelRecovery?.();
+        this.cancelRecovery = undefined;
         this.onBackendChange = null;
         this.releaseAllTextures();
+        this.releaseRetainedFrame();
         this.releaseVertexBuffer();
         this.colorUniformBuffer?.destroy();
         this.clearColorResources();
@@ -331,22 +378,30 @@ export class PageRenderer {
         this.frameCanvas = null;
         this.frameContext = null;
     }
-    renderWebGpu(frame) {
+    renderWebGpu(frame, retain = false) {
         if (!this.device || !this.context || !this.pipeline || !this.sampler || !this.colorUniformBuffer || !this.colorBindGroup)
+            return;
+        const retained = retain ? this.getRetainedFrame(frame.width, frame.height) : undefined;
+        const sources = retained?.sources;
+        const append = !!sources?.size;
+        const tiles = append
+            ? frame.tiles.filter((tile) => tile.detail && !sources.has(tile.source))
+            : frame.tiles;
+        if (append && !tiles.length)
             return;
         // Resolve every tile's texture and pack all vertex data into one array
         // before the pass starts, so the pass itself allocates nothing.
         const drawable = [];
         let paperClips;
         if (this.transparentBackground) {
-            for (const { rotation } of frame.tiles) {
+            for (const { rotation } of tiles) {
                 if (rotation)
                     (paperClips ?? (paperClips = new Set())).add(rotation.clip);
             }
         }
-        const vertices = new Float32Array((frame.tiles.length + (paperClips?.size ?? 0)) * 6 * VERTEX_STRIDE);
+        const vertices = new Float32Array((tiles.length + (paperClips?.size ?? 0)) * 6 * VERTEX_STRIDE);
         let vertexCursor = 0;
-        for (const tile of frame.tiles) {
+        for (const tile of tiles) {
             const entry = this.getOrCreateTexture(tile.source);
             if (!entry)
                 continue;
@@ -380,12 +435,13 @@ export class PageRenderer {
             this.device.queue.writeBuffer(vertexBuffer, 0, vertices.buffer, vertices.byteOffset, vertexCursor * VERTEX_STRIDE * 4);
         }
         const encoder = this.device.createCommandEncoder();
+        const target = this.context.getCurrentTexture();
         const pass = encoder.beginRenderPass({
             colorAttachments: [
                 {
-                    view: this.context.getCurrentTexture().createView(),
+                    view: retained?.view ?? target.createView(),
                     clearValue: this.transparentBackground ? [0, 0, 0, 0] : [1, 1, 1, 1],
-                    loadOp: 'clear',
+                    loadOp: append ? 'load' : 'clear',
                     storeOp: 'store'
                 }
             ]
@@ -414,7 +470,36 @@ export class PageRenderer {
             }
         }
         pass.end();
+        if (retained) {
+            encoder.copyTextureToTexture({ texture: retained.texture }, { texture: target }, [frame.width, frame.height]);
+        }
         this.device.queue.submit([encoder.finish()]);
+        if (retained)
+            for (const tile of tiles)
+                retained.sources.add(tile.source);
+    }
+    getRetainedFrame(width, height) {
+        const previous = this.retainedFrame;
+        if (previous?.width === width && previous.height === height)
+            return previous;
+        this.releaseRetainedFrame();
+        const texture = this.device.createTexture({
+            size: [width, height],
+            format: this.format,
+            usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC,
+        });
+        try {
+            const view = texture.createView();
+            return this.retainedFrame = { texture, view, width, height, sources: new Set() };
+        }
+        catch (error) {
+            texture.destroy();
+            throw error;
+        }
+    }
+    releaseRetainedFrame() {
+        this.retainedFrame?.texture.destroy();
+        this.retainedFrame = undefined;
     }
     getOrCreateTexture(source) {
         if (!this.device)
@@ -511,13 +596,15 @@ export class PageRenderer {
         const composed = this.getFrameCanvas(frame.width, frame.height);
         if (!composed)
             return;
-        composed.width = Math.max(1, frame.width);
-        composed.height = Math.max(1, frame.height);
-        if (this.frameContext && !this.transparentBackground) {
-            this.frameContext.fillStyle = '#fff';
-            this.frameContext.fillRect(0, 0, frame.width, frame.height);
-        }
         const ctx = this.frameContext;
+        if (ctx) {
+            if (this.transparentBackground)
+                ctx.clearRect(0, 0, frame.width, frame.height);
+            else {
+                ctx.fillStyle = '#fff';
+                ctx.fillRect(0, 0, frame.width, frame.height);
+            }
+        }
         const filledPaper = this.transparentBackground ? new Set() : null;
         if (ctx)
             for (const tile of frame.tiles) {
@@ -544,9 +631,11 @@ export class PageRenderer {
         const context2d = canvas.getContext('2d');
         if (!context2d)
             throw new Error('2d context unavailable');
-        canvas.width = composed.width;
-        canvas.height = composed.height;
-        context2d.clearRect(0, 0, composed.width, composed.height);
+        if (canvas.width !== composed.width)
+            canvas.width = composed.width;
+        if (canvas.height !== composed.height)
+            canvas.height = composed.height;
+        context2d.globalCompositeOperation = 'copy';
         context2d.drawImage(composed, 0, 0, composed.width, composed.height);
         if (this._backend !== 'error' && this._backend !== 'webgpu') {
             this._backend = 'unsupported';

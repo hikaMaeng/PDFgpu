@@ -31,6 +31,7 @@ export interface BitmapCacheConstructorOptions {
 export declare class RasterCache {
     private readonly maxBytes;
     private readonly entriesMap;
+    private readonly byPage;
     private readonly onRelease;
     private bytesUsed;
     constructor(options?: BitmapCacheConstructorOptions);
@@ -49,6 +50,8 @@ export declare class RasterCache {
         dpiRounded?: number;
     }, protectedKeys?: ReadonlySet<string>): void;
     delete(key: string): void;
+    private removePageEntry;
+    pageEntries(pageIndex: number): Iterable<CachedRaster>;
     keys(): string[];
     values(): CachedRaster[];
     entries(): CachedRaster[];

@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createPdfGpuViewer } from '../dist/index.js';
+
+function mockViewport() {
+  const original = new Map();
+  const override = (name, value) => {
+    original.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+  };
+  const frames = new Map();
+  const children = [];
+  const resizeCallbacks = new Set();
+  let frameId = 0;
+  let submissions = 0;
+  const device = {
+    createSampler: () => ({}),
+    createShaderModule: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBindGroup: () => ({}),
+    createBuffer: () => ({ destroy() {} }),
+    createTexture: () => ({ createView: () => ({}), destroy() {} }),
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, draw() {}, end() {} }),
+      finish: () => ({}),
+    }),
+    queue: { writeBuffer() {}, copyExternalImageToTexture() {}, submit() { submissions += 1; } },
+    destroy() {},
+  };
+  const gpuContext = { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) };
+  const createElement = (tag) => Object.assign(new EventTarget(), {
+    style: {}, dataset: {},
+    ...(tag === 'canvas' && { getContext: () => gpuContext }),
+    setAttribute() {},
+    appendChild(child) { child.parentElement = this; children.push(child); },
+    remove() { this.parentElement = null; },
+  });
+  const viewport = Object.assign(createElement('div'), { clientWidth: 2000, clientHeight: 500, scrollTop: 0, scrollLeft: 0 });
+  override('navigator', { gpu: { requestAdapter: async () => ({ requestDevice: async () => device }), getPreferredCanvasFormat: () => 'rgba8unorm' } });
+  override('document', { createElement });
+  override('ResizeObserver', class {
+    constructor(callback) { this.callback = callback; }
+    observe() { resizeCallbacks.add(this.callback); }
+    disconnect() { resizeCallbacks.delete(this.callback); }
+  });
+  override('requestAnimationFrame', (callback) => { frames.set(++frameId, callback); return frameId; });
+  override('cancelAnimationFrame', (id) => frames.delete(id));
+  return {
+    viewport,
+    get submissions() { return submissions; },
+    frame(now = performance.now()) {
+      const callbacks = [...frames.values()];
+      frames.clear();
+      for (const callback of callbacks) callback(now);
+    },
+    resize(width, height) {
+      viewport.clientWidth = width;
+      viewport.clientHeight = height;
+      for (const callback of resizeCallbacks) callback();
+    },
+    restore() {
+      for (const [name, descriptor] of original) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else delete globalThis[name];
+      }
+    },
+  };
+}
+
+test('merges raster completions and resize callbacks into a single composite per frame', async () => {
+  const env = mockViewport();
+  const pending = new Map();
+  const provider = {
+    kind: 'webapi', queueDepth: 2,
+    async open() {
+      return { pageCount: 2, pages: [0, 1].map((index) => ({ index, widthPts: 600, heightPts: 800, rotation: 0 })) };
+    },
+    renderPreview({ pageIndex, dpi }) {
+      return new Promise((resolve) => {
+        pending.set(pageIndex, () => resolve({ source: {}, width: 800, height: 1067, dpi, pageIndex, kind: 'preview' }));
+      });
+    },
+    renderTile: () => new Promise(() => {}),
+    dispose() {},
+  };
+  let controller;
+  try {
+    controller = await createPdfGpuViewer({ container: env.viewport, provider, viewMode: 'spread', spreadPairing: 'paired' });
+    await controller.load('fixture.pdf');
+    env.frame();
+    assert.equal(env.submissions, 1);
+    assert.deepEqual([...pending.keys()], [0, 1]);
+
+    pending.get(0)();
+    pending.get(1)();
+    await new Promise(setImmediate);
+    assert.equal(env.submissions, 1);
+    env.frame(performance.now() + 10_000);
+    assert.equal(env.submissions, 2);
+
+    let geometryChanges = 0;
+    const unsubscribe = controller.subscribeViewport(() => { geometryChanges += 1; });
+    assert.equal(geometryChanges, 1);
+    env.frame(performance.now() + 10_000);
+    const stableState = controller.getState();
+    const initial = controller.getPageTransform(0);
+
+    env.viewport.scrollTop = 20;
+    env.viewport.dispatchEvent(new Event('scroll'));
+    env.viewport.dispatchEvent(new Event('scroll'));
+    env.frame();
+    assert.equal(env.submissions, 3);
+    assert.equal(controller.getState(), stableState);
+    assert.equal(geometryChanges, 2);
+    assert.equal(controller.getPageTransform(0).f, initial.f - 20);
+
+    env.resize(2100, 500);
+    env.resize(2200, 500);
+    env.frame();
+    assert.equal(env.submissions, 4);
+    assert.equal(geometryChanges, 3);
+    assert.equal(controller.getPageTransform(0).e, initial.e + 100);
+
+    env.resize(2200, 500);
+    env.viewport.dispatchEvent(new Event('scroll'));
+    env.frame();
+    assert.equal(env.submissions, 4);
+    assert.equal(geometryChanges, 3);
+    unsubscribe();
+  } finally {
+    controller?.dispose();
+    env.restore();
+  }
+});

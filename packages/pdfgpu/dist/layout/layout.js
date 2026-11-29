@@ -43,7 +43,10 @@ function firstPageEndingAfter(positions, top) {
     while (low <= high) {
         const middle = Math.floor((low + high) / 2);
         const page = positions[middle];
-        if (page.top + page.height >= top) {
+        // A spread shares a row start, but its individual page bottoms can be out of order.
+        const neighbor = positions[middle - 1]?.rowIndex === page.rowIndex ? positions[middle - 1] : positions[middle + 1];
+        const rowHeight = neighbor?.rowIndex === page.rowIndex ? Math.max(page.height, neighbor.height) : page.height;
+        if (page.top + rowHeight >= top) {
             result = middle;
             high = middle - 1;
         }
@@ -186,7 +189,7 @@ export function windowPageIndices(positions, window) {
  * in document coordinates, so every page of the overscan window (two viewports above
  * and below) counted as visible and received full-page detail tiles.
  */
-export function visiblePageIndices(positions, window, scrollTop, viewportHeight) {
+export function visiblePageIndices(positions, window, scrollTop, viewportHeight, scrollLeft = -Infinity, viewportWidth = Infinity) {
     const viewTop = scrollTop;
     const viewBottom = scrollTop + Math.max(1, viewportHeight);
     const result = [];
@@ -194,7 +197,10 @@ export function visiblePageIndices(positions, window, scrollTop, viewportHeight)
         const item = positions[i];
         if (!item)
             continue;
-        if (item.top < viewBottom && item.top + item.height > viewTop) {
+        const intersectsVertically = item.top < viewBottom && item.top + item.height > viewTop;
+        const intersectsHorizontally = viewportWidth === Infinity
+            || (item.left < scrollLeft + viewportWidth && item.left + item.width > scrollLeft);
+        if (intersectsVertically && intersectsHorizontally) {
             result.push(item.index);
         }
     }

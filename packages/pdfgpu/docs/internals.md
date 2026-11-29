@@ -82,7 +82,7 @@ preview로 남습니다. zoom 0.5 / 1 / 2 회귀 테스트가
 - `device.lost`가 `'destroyed'` 외의 이유로 풀리면(GPU 프로세스 재시작 등) 같은
   캔버스에 새 adapter/device를 요청해 context를 다시 configure합니다. 죽은 장치의
   텍스처는 `destroy()` 없이 버리고, 캐시의 raster에서 다음 프레임에 다시 올립니다.
-  복구되면 `onDeviceRestored`로 뷰어에 다시 그리기를 요청합니다.
+  교체 장치도 잇따라 소실되면 0·100·250ms 간격으로 최대 세 번 시도합니다. 장치가 5초 이상 유지된 뒤 소실되면 횟수를 다시 셉니다. 복구하면 뷰어에 다시 그리기를 요청합니다.
 - `webgpu` context를 받은 캔버스는 2D context를 줄 수 없습니다. 그래서 WebGPU 렌더가
   실패해도 그 캔버스에 2D fallback을 시도하지 않고 프레임을 건너뜁니다. 이전
   구현은 이 경우 매 프레임 `'2d context unavailable'`을 던졌습니다. 2D 경로는
@@ -90,15 +90,13 @@ preview로 남습니다. zoom 0.5 / 1 / 2 회귀 테스트가
 
 ## 상태 알림
 
-- `renderCycle`은 스크롤 중 매 animation frame마다 `notify()`를 부릅니다. 모든 상태
-  필드(원시값, `visiblePages`는 원소 비교)가 직전 스냅샷과 같으면 구독자를 부르지
-  않습니다. React 소비자가 같은 상태로 매 프레임 전체를 다시 렌더링하던 것을
-  막기 위한 것입니다. 상태에 중첩 객체가 없으므로 제자리 수정이 묻힐 일은 없습니다.
+- 합성을 마친 프레임에서는 상태 필드를 직전 스냅샷과 비교합니다. 값이 달라질 때만
+  `subscribe` 구독자를 호출합니다. 오버레이는 `subscribeViewport`로 스크롤이나
+  컨테이너 크기, 보정 각도가 바뀐 프레임의 좌표를 읽습니다.
 
 ## 보이는 페이지
 
-- `visiblePages`는 뷰포트 `[scrollTop, scrollTop + clientHeight)`와 실제로 겹치는
-  페이지입니다(`layout.ts` `visiblePageIndices`). 디테일 타일 발주와 합성은 이 페이지에만
+- `visiblePages`는 뷰포트의 가로·세로 범위와 겹치는 페이지입니다(`layout.ts` `visiblePageIndices`). 디테일 타일 발주와 합성은 이 페이지에만
   합니다. 오버스캔 창(위아래 뷰포트 `overscanPages`개) 전체는 `windowPageIndices`로 따로
   구해 page shell을 미리 배치하는 데만 씁니다.
 - 이전 필터 `top + height >= 0`은 문서 좌표에서 항상 참이라 오버스캔 창 전체가
@@ -142,8 +140,12 @@ preview로 남습니다. zoom 0.5 / 1 / 2 회귀 테스트가
 - 이동 후 500ms에 새 활성 페이지를 기준으로 프리캐시 탐색 위치를 잡습니다. 두 방향은 독립적으로 진행하고, 캐시가 적중하면 해당 페이지를 건너뜁니다. 범용 공급자는 ±2로 제한하며 선언한 동시성을 지킵니다.
 - 캐시는 프리뷰 64 MiB와 상세 타일 128 MiB로 나눕니다. 현재 화면에 필수인 프리뷰는 프리뷰 예산을 초과할 수 있습니다. 사전 로딩은 가까운 프리뷰를 보호하고, 상세는 현재 DPI와 viewport의 타일을 보호합니다.
 - 문서가 바뀌면 스케줄러를 초기화하고 이전 세대의 늦은 비트맵은 닫습니다.
-- viewport window 계산은 페이지 배열 선형 스캔이 아니라 binary search를 사용합니다.
-- frame 합성은 cache 전체를 visible page마다 반복 스캔하지 않고, 한 번만 visible detail 항목을 page별로 그룹화합니다.
+- 뷰포트 범위는 스프레드 행의 최대 높이로 이분 탐색합니다. 타일 캐시는 페이지별로 찾아보고, 상세 스케줄러는 완료된 키를 대기 목록에서 제거합니다.
+- 렌더 결과는 다음 RAF에서 함께 합성합니다. 폐기한 타일의 완료 알림으로는 화면을 다시 그리지 않습니다.
+- 고정 뷰포트에서 상세 타일만 도착하면 한 프레임을 텍스처에 보관합니다. 후속 배치는
+  새 타일만 그린 뒤 보관한 전체 화면을 표시용 텍스처로 복사합니다. 보관 한도는
+  16,777,216픽셀입니다. 스크롤·크기·색·미리보기·기울기가 바뀌면 표시용 텍스처에
+  화면 전체를 바로 합성합니다. 회전 타일이 있는 프레임도 직접 합성합니다.
 
 ## PDFium in-memory 공급자
 
@@ -154,14 +156,14 @@ preview로 남습니다. zoom 0.5 / 1 / 2 회귀 테스트가
 
 - URL source downloads are read through the response stream. When the server
   provides `Content-Length`, byte progress is reported to the controller and
-  mapped to the opening portion of `PdfGpuViewerState.loadProgress`; without a
-  total size the consumer receives an indeterminate opening state.
+  mapped to the opening portion of `PdfGpuViewerState.loadProgress`. The engine
+  aborts an active download when opening another document or disposing.
 - 문서 open 시 manifest(page count, page size, rotation)는 첫 PDFium document에서 한 번만 추출합니다.
 - 기본 엔진은 **워커 풀**입니다(`engine/workerPoolEngine.ts`). 워커마다 전용 Web
   Worker(`engine/pdfiumWorkerMain.ts`)에 자기 PDFium WASM 인스턴스와 문서 사본을
   가지므로, 풀 크기만큼 동시에 래스터화하고 래스터화는 메인 스레드에서 돌지
   않습니다. 결과는 transfer된 `ImageBitmap`이라 `copyExternalImageToTexture`에
-  바로 씁니다.
+  바로 씁니다. 클립 캡처는 선택 사각형과 경계 보간에 필요한 1px만 래스터화합니다.
 - 풀 크기: `poolSize` 또는 `min(4, hardwareConcurrency - 1)`, 1..8로 제한. 메모리는
   풀 크기에 비례합니다 — 워커마다 파일 전체와 PDFium 힙을 갖습니다.
 - `open()`: 첫 워커가 manifest를 추출하고 나머지는 그 manifest를 받아 페이지를 다시

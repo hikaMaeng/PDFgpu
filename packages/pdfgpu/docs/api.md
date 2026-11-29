@@ -7,6 +7,7 @@
   - `onProgress` receives downloaded byte counts when the source is fetched by the provider.
   - `renderPreview({ pageIndex, signal }): Promise<PdfRasterResult>`
   - `renderTile({ pageIndex, dpi, tileX, tileY, tileWidth, tileHeight, signal }): Promise<PdfRasterResult>`
+  - `renderRegion?(request): Promise<PdfRasterResult>`는 캡처 영역을 요청 DPI 그대로 래스터화합니다. 내장 PDFium 공급자가 구현합니다.
   - `dispose(): void | Promise<void>`
   - `kind?: 'in-memory' | 'webapi' | 'websocket'`
   - `endpoint?: string`
@@ -54,7 +55,7 @@
     - `setZoom(value)`
     - `zoomIn()`
     - `zoomOut()`
-    - `setViewMode(mode)`
+    - `setViewMode(mode, fitMode?)`는 보기와 맞춤 정책을 한 번에 적용합니다.
     - `setSpreadPlacement(placement)`
     - `setSpreadPairing(pairing)` — 런타임 전환. 현재 페이지가 든 새 행의 첫 페이지로 착지하고 구독자에게 알립니다
     - `setFitMode(mode)`
@@ -69,13 +70,14 @@
     - `getPageTransform(pageIndex)` — 표시 방향 기준 PDF 좌상단 포인트를 뷰포트 CSS 픽셀로 옮기는 affine 행렬입니다.
     - `getState()`
     - `subscribe(listener)`
+    - `subscribeViewport(listener)`는 스크롤·크기·줌·보정 각도로 좌표가 바뀌면 프레임당 한 번 알립니다. 등록 시에도 즉시 한 번 호출합니다.
     - `dispose()`
 
 ## 스캔 페이지 기울기
 
 - PDFium은 `renderPreview({ pageIndex, detectSkew: true })` 요청에 `skewDegrees`를 돌려줍니다. 양수는 화면 기준 시계 방향입니다. `0`은 기울기가 작거나 신뢰할 측정값이 없는 경우를 포함합니다. 프리뷰와 상세 타일의 소스 픽셀은 원본 방향입니다.
 - 뷰어는 96 DPI 프리뷰에서 페이지별 각도를 구합니다. 본문이 담긴 스캔 이미지가 대부분을 차지하는 페이지에서 ±3° 범위를 검사하고 0.15° 이상일 때 보정합니다. 양쪽 보기에서도 페이지별 각도를 각각 사용합니다.
-- `getPageTransform`의 `{a,b,c,d,e,f}`는 `x′ = a*x + c*y + e`, `y′ = b*x + d*y + f`를 뜻합니다. 원점은 PDF의 기본 방향이 반영된 페이지의 좌상단이며 y는 아래로 증가합니다. 프리뷰의 보정 각도가 확정되면 `subscribe`로 알립니다. 스크롤 좌표가 필요한 소비자는 스크롤 이벤트에서도 변환을 읽습니다.
+- `getPageTransform`의 `{a,b,c,d,e,f}`는 `x′ = a*x + c*y + e`, `y′ = b*x + d*y + f`를 뜻합니다. 원점은 PDF의 기본 방향이 반영된 페이지의 좌상단이며 y는 아래로 증가합니다. 프리뷰의 보정 각도가 확정되면 `subscribeViewport`로 알립니다. 행렬에는 가로·세로 스크롤 위치가 반영됩니다.
 - `projectOverlays`의 `left/top/width/height`는 보정 전 사각형입니다. `rotation`이 있으면 `centerX/centerY` 뷰포트 픽셀을 기준으로 `radians`만큼 회전합니다.
 - `captureRegion`은 화면과 같은 방향의 PNG를 내보냅니다. 저장할 `rect`는 선택 영역을 역변환한 뒤 원본 PDF 좌표에서 구한 축 정렬 경계입니다. PDF 파일은 읽기만 합니다.
 

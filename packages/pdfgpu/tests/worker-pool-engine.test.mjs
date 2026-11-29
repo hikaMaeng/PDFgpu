@@ -134,6 +134,40 @@ describe('pdfium worker pool', () => {
     await engine.dispose();
   });
 
+  it('aborts an unfinished download when another document replaces it or the pool is disposed', async () => {
+    const { factory, shared } = createFakeWorkers();
+    const downloads = [];
+    const engine = await WorkerPoolPdfEngine.create({
+      createWorker: factory,
+      size: 1,
+      loadBytes(source, onProgress, signal) {
+        downloads.push(signal);
+        if (source instanceof Uint8Array) return Promise.resolve(source);
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      },
+    });
+    const stale = assert.rejects(engine.open('https://example.invalid/first.pdf'), { name: 'AbortError' });
+    await engine.open(Uint8Array.of(2));
+    await stale;
+    assert.equal(downloads[0].aborted, true);
+    assert.equal(shared.workers[0].documentByte, 2);
+    const pending = assert.rejects(engine.open('https://example.invalid/next.pdf'), { name: 'AbortError' });
+    await engine.dispose();
+    await pending;
+    assert.equal(downloads.at(-1).aborted, true);
+  });
+
+  it('sends a region raster at the caller’s exact DPI and bounds', async () => {
+    const { engine, shared } = await openPool(1);
+    const request = { pageIndex: 0, dpi: 197, tileX: 100, tileY: 80, tileWidth: 50, tileHeight: 60 };
+    await engine.renderRegion(request);
+    const message = shared.workers[0].received.at(-1);
+    assert.deepEqual(message, { type: 'tile', ...request, id: message.id });
+    await engine.dispose();
+  });
+
   it('does not close a newer PDF after an older open is superseded', async () => {
     const { factory, shared } = createFakeWorkers({ openDelayMs: [15] });
     const engine = await WorkerPoolPdfEngine.create({ createWorker: factory, size: 4, loadBytes });

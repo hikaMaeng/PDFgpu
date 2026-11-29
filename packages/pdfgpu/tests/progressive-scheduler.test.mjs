@@ -25,6 +25,8 @@ function setup({ radius = Infinity, roles = ['forward', 'backward', 'detail', 'd
   const running = new Map();
   const cache = new Set();
   const limits = { scan: true };
+  const changes = [];
+  let detailChecks = 0;
   const scheduler = new ProgressiveRasterScheduler({
     slots: () => slots,
     render(id, task) {
@@ -32,15 +34,19 @@ function setup({ radius = Infinity, roles = ['forward', 'backward', 'detail', 'd
       requests.push({ id, task, at: now });
       return new Promise((resolve, reject) => running.set(id, { task, resolve, reject }));
     },
-    has: ({ key }) => cache.has(key),
+    has: ({ key, kind }) => {
+      if (kind === 'detail') detailChecks += 1;
+      return cache.has(key);
+    },
     canPrefetch: () => limits.scan,
     cache: ({ key }) => { cache.add(key); return true; },
-    changed() {},
+    changed: (task, accepted) => changes.push({ key: task.key, accepted }),
     failed() {},
     prefetchRadius: radius,
   }, time);
   return {
-    scheduler, slots, requests, cache, limits,
+    scheduler, slots, requests, cache, limits, changes,
+    get detailChecks() { return detailChecks; },
     advance(ms) {
       const until = now + ms;
       while (wake && wake.at <= until) {
@@ -123,9 +129,27 @@ it('uses the second detail slot on a different view and drops the previous resul
   assert.deepEqual(posted(f, 'detail'), [[2, 3, 200], [3, 8, 400]]);
   await f.finish(2);
   assert.equal(f.cache.has(detailTask(2).key), false);
+  assert.deepEqual(f.changes.at(-1), { key: detailTask(2).key, accepted: false });
   assert.equal(posted(f, 'detail').length, 2);
   await f.finish(3);
   assert.ok(f.cache.has(detailTask(7).key));
+});
+
+it('checks each completed detail key only a constant number of times', async () => {
+  const f = setup();
+  const tiles = Array.from({ length: 40 }, (_, index) => detailTask(3, 512 * index));
+  f.view(2, [2, 3], [detailTask(2), ...tiles]);
+  await f.finish(1);
+  f.advance(200);
+  for (const tile of tiles) {
+    assert.equal(f.requests.at(-1).task.key, tile.key);
+    await f.finish(2);
+  }
+  assert.ok(f.detailChecks <= tiles.length * 3);
+  assert.equal(f.changes.at(-1).accepted, true);
+  await f.finish(0);
+  assert.equal(f.requests.at(-1).task.key, detailTask(2).key);
+  await f.finish(2);
 });
 
 it('adopts a late result when the same document and tile are visible again', async () => {

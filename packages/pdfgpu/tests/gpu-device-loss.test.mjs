@@ -58,7 +58,7 @@ function createLosableGpu(log) {
     };
     device.loseUnexpectedly = () => resolveLost({ reason: 'unknown', message: 'gpu process restarted' });
     log.devices.push(device);
-    if (id === log.immediatelyLostDevice) device.loseUnexpectedly();
+    if (id === log.immediatelyLostDevice || (id >= 2 && log.loseEveryReplacement)) device.loseUnexpectedly();
     return device;
   };
   return {
@@ -211,7 +211,11 @@ describe('webgpu device loss', () => {
   for (const missingAdapter of [false, true]) {
     it(`does not report an immediately lost replacement as restored (next adapter ${missingAdapter ? 'missing' : 'available'})`, async () => {
       await withGpu(async (log) => {
-        const renderer = new PageRenderer();
+        const pending = [];
+        const renderer = new PageRenderer(false, (callback, delay) => {
+          pending.push({ callback, delay });
+          return () => {};
+        });
         await renderer.init(boundCanvas(log));
         const backends = [];
         renderer.onBackendChange = (backend) => { backends.push(backend); };
@@ -219,6 +223,10 @@ describe('webgpu device loss', () => {
         if (missingAdapter) log.missingAdapterAt = 3;
 
         log.devices[0].loseUnexpectedly();
+        await flush();
+        assert.equal(log.adapters, 2);
+        assert.deepEqual(pending.map(({ delay }) => delay), [100]);
+        pending.shift().callback();
         await flush();
 
         assert.equal(log.adapters, 3);
@@ -228,6 +236,32 @@ describe('webgpu device loss', () => {
       });
     });
   }
+
+  it('backs off and stops after three replacement attempts that lose the device', async () => {
+    await withGpu(async (log) => {
+      const pending = [];
+      const renderer = new PageRenderer(false, (callback, delay) => {
+        pending.push({ callback, delay });
+        return () => {};
+      });
+      await renderer.init(boundCanvas(log));
+      log.loseEveryReplacement = true;
+      log.devices[0].loseUnexpectedly();
+      await flush();
+
+      for (const delay of [100, 250]) {
+        assert.equal(pending.length, 1);
+        const next = pending.shift();
+        assert.equal(next.delay, delay);
+        next.callback();
+        await flush();
+      }
+      assert.equal(log.adapters, 4);
+      assert.equal(pending.length, 0);
+      assert.equal(renderer.state, 'error');
+      renderer.dispose();
+    });
+  });
 
   it('skips the frame instead of throwing when a webgpu canvas has no usable device', async () => {
     await withGpu(async (log) => {

@@ -16,7 +16,7 @@ export interface WorkerLike {
 export interface WorkerPoolOptions {
     createWorker: () => WorkerLike;
     size: number;
-    loadBytes: (source: PdfDocumentSource, onProgress?: PdfLoadProgressListener) => Promise<Uint8Array>;
+    loadBytes: (source: PdfDocumentSource, onProgress?: PdfLoadProgressListener, signal?: AbortSignal) => Promise<Uint8Array>;
 }
 /**
  * In-memory engine that rasterizes in a pool of dedicated workers.
@@ -35,6 +35,7 @@ export declare class WorkerPoolPdfEngine implements PdfDocumentEngine {
     private readonly slotListeners;
     private manifest;
     private generation;
+    private download?;
     private disposed;
     private constructor();
     /** Starts up to `size` workers. A partially initialized pool can still render. */
@@ -48,6 +49,7 @@ export declare class WorkerPoolPdfEngine implements PdfDocumentEngine {
     tryRenderForViewer(id: number, task: RasterTask, detectSkew?: boolean): Promise<PdfRasterResult> | undefined;
     renderPreview(request: PdfPreviewRenderRequest): Promise<PdfRasterResult>;
     renderTile(request: PdfTileRenderRequest): Promise<PdfRasterResult>;
+    renderRegion(request: PdfTileRenderRequest): Promise<PdfRasterResult>;
     dispose(): Promise<void>;
     private tileRequest;
     private render;

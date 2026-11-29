@@ -64,7 +64,7 @@ function closeIfBitmap(source: unknown) {
 export interface WorkerPoolOptions {
   createWorker: () => WorkerLike;
   size: number;
-  loadBytes: (source: PdfDocumentSource, onProgress?: PdfLoadProgressListener) => Promise<Uint8Array>;
+  loadBytes: (source: PdfDocumentSource, onProgress?: PdfLoadProgressListener, signal?: AbortSignal) => Promise<Uint8Array>;
 }
 
 /**
@@ -83,6 +83,7 @@ export class WorkerPoolPdfEngine implements PdfDocumentEngine {
   private readonly slotListeners = new Set<() => void>();
   private manifest: PdfDocumentManifest | null = null;
   private generation = 0;
+  private download?: AbortController;
   private disposed = false;
 
   private constructor(private readonly options: WorkerPoolOptions) {}
@@ -124,7 +125,11 @@ export class WorkerPoolPdfEngine implements PdfDocumentEngine {
     if (this.disposed) throw new Error('engine is disposed');
     const token = ++this.generation;
     this.manifest = null;
-    const bytes = await this.options.loadBytes(source, onProgress);
+    this.download?.abort();
+    const download = this.download = new AbortController();
+    const bytes = await this.options.loadBytes(source, onProgress, download.signal).finally(() => {
+      if (this.download === download) this.download = undefined;
+    });
     if (token !== this.generation) throw abortError();
 
     const live = this.liveSlots();
@@ -204,10 +209,17 @@ export class WorkerPoolPdfEngine implements PdfDocumentEngine {
     return this.render(this.tileRequest(request), request.signal);
   }
 
+  async renderRegion(request: PdfTileRenderRequest): Promise<PdfRasterResult> {
+    this.assertPage(request.pageIndex);
+    return this.render({ ...this.tileRequest(request), dpi: request.dpi }, request.signal);
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     this.generation += 1;
+    this.download?.abort();
+    this.download = undefined;
     this.manifest = null;
     this.terminateAll();
     this.slotListeners.clear();

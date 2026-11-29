@@ -48,4 +48,4 @@ export declare function windowPageIndices(positions: PositionedPage[], window: V
  * in document coordinates, so every page of the overscan window (two viewports above
  * and below) counted as visible and received full-page detail tiles.
  */
-export declare function visiblePageIndices(positions: PositionedPage[], window: ViewportWindow, scrollTop: number, viewportHeight: number): number[];
+export declare function visiblePageIndices(positions: PositionedPage[], window: ViewportWindow, scrollTop: number, viewportHeight: number, scrollLeft?: number, viewportWidth?: number): number[];

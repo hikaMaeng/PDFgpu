@@ -90,7 +90,10 @@ function firstPageEndingAfter(positions: PositionedPage[], top: number) {
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
     const page = positions[middle];
-    if (page.top + page.height >= top) {
+    // A spread shares a row start, but its individual page bottoms can be out of order.
+    const neighbor = positions[middle - 1]?.rowIndex === page.rowIndex ? positions[middle - 1] : positions[middle + 1];
+    const rowHeight = neighbor?.rowIndex === page.rowIndex ? Math.max(page.height, neighbor.height) : page.height;
+    if (page.top + rowHeight >= top) {
       result = middle;
       high = middle - 1;
     } else {
@@ -255,7 +258,9 @@ export function visiblePageIndices(
   positions: PositionedPage[],
   window: ViewportWindow,
   scrollTop: number,
-  viewportHeight: number
+  viewportHeight: number,
+  scrollLeft = -Infinity,
+  viewportWidth = Infinity,
 ): number[] {
   const viewTop = scrollTop;
   const viewBottom = scrollTop + Math.max(1, viewportHeight);
@@ -263,7 +268,10 @@ export function visiblePageIndices(
   for (let i = window.from; i <= window.to; i += 1) {
     const item = positions[i];
     if (!item) continue;
-    if (item.top < viewBottom && item.top + item.height > viewTop) {
+    const intersectsVertically = item.top < viewBottom && item.top + item.height > viewTop;
+    const intersectsHorizontally = viewportWidth === Infinity
+      || (item.left < scrollLeft + viewportWidth && item.left + item.width > scrollLeft);
+    if (intersectsVertically && intersectsHorizontally) {
       result.push(item.index);
     }
   }

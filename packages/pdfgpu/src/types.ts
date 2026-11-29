@@ -100,6 +100,8 @@ export interface PdfRasterProvider {
   open(source: PdfDocumentSource, onProgress?: PdfLoadProgressListener): Promise<PdfDocumentManifest>;
   renderPreview(request: PdfPreviewRenderRequest): Promise<PdfRasterResult>;
   renderTile(request: PdfTileRenderRequest): Promise<PdfRasterResult>;
+  /** Optional source-region rasterization at the requested DPI for high-resolution capture. */
+  renderRegion?(request: PdfTileRenderRequest): Promise<PdfRasterResult>;
   dispose(): void | Promise<void>;
   readonly kind?: PdfRasterProviderKind;
   readonly endpoint?: string;
@@ -168,7 +170,7 @@ export interface PdfGpuViewerController extends PdfGpuCaptureController {
   setZoom(value: number): void;
   zoomIn(): void;
   zoomOut(): void;
-  setViewMode(mode: PdfGpuViewMode): void;
+  setViewMode(mode: PdfGpuViewMode, fitMode?: PdfGpuFitMode): void;
   setSpreadPlacement(placement: PdfGpuSpreadPlacement): void;
   /**
    * Switches spread row formation at runtime. The view lands on the row that
@@ -191,6 +193,8 @@ export interface PdfGpuViewerController extends PdfGpuCaptureController {
   projectOverlays(overlays: PdfGpuOverlayItem[]): PdfGpuOverlayProjection[];
   getState(): PdfGpuViewerState;
   subscribe(listener: (state: PdfGpuViewerState) => void): () => void;
+  /** Runs on viewport-coordinate changes independently of the reader state snapshot. */
+  subscribeViewport(listener: () => void): () => void;
   dispose(): void;
 }
 

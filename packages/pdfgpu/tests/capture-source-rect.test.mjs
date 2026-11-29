@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { captureSourceRect } from '../dist/viewer/capture.js';
+import { captureSourceRect, captureTile } from '../dist/viewer/capture.js';
 import { createWebApiPdfRasterProvider, createWebSocketPdfRasterProvider } from '../dist/index.js';
 
 // External criterion: the definition of DPI. One inch is 72 PDF points and
@@ -15,6 +15,17 @@ import { createWebApiPdfRasterProvider, createWebSocketPdfRasterProvider } from 
 const LETTER = { widthPts: 612, heightPts: 792 };
 
 describe('capture source rectangle', () => {
+  it('rasterizes only the selected area and its sampling border', () => {
+    const rect = { x: 72, y: 144, width: 144, height: 72 };
+    const { tileX, tileY, tileWidth, tileHeight } = captureTile(0, 192, rect, LETTER.widthPts, LETTER.heightPts);
+    assert.deepEqual({ tileX, tileY, tileWidth, tileHeight }, { tileX: 191, tileY: 383, tileWidth: 386, tileHeight: 194 });
+  });
+
+  it('clips the sampling border to the PDF extent', () => {
+    const rect = { x: 600, y: 780, width: 12, height: 12 };
+    const { tileX, tileY, tileWidth, tileHeight } = captureTile(0, 192, rect, LETTER.widthPts, LETTER.heightPts);
+    assert.deepEqual({ tileX, tileY, tileWidth, tileHeight }, { tileX: 1599, tileY: 2079, tileWidth: 33, tileHeight: 33 });
+  });
   it('samples a 96 DPI raster at 96 px per inch even when 192 DPI was requested', () => {
     const rect = { x: 72, y: 144, width: 144, height: 72 }; // 1in, 2in, 2in x 1in
     const raster = { width: 816, height: 1056 };

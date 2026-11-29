@@ -17,17 +17,23 @@ export function pageRectToViewportRect(page: PositionedPage, rect: PdfPageRect, 
   return { left: page.left + rect.x * page.width, top: page.top + rect.y * page.height - scrollTop, width: rect.width * page.width, height: rect.height * page.height };
 }
 
-export function findPageAtViewportPoint(layout: LayoutMetrics, point: ViewportPoint, scrollTop: number): PositionedPage | undefined {
+export function findPageAtViewportPoint(layout: LayoutMetrics, point: ViewportPoint, scrollTop: number, scrollLeft = 0): PositionedPage | undefined {
+  const documentX = point.x + scrollLeft;
   const documentY = point.y + scrollTop;
-  return layout.pagePositions.find((page) => point.x >= page.left && point.x <= page.left + page.width && documentY >= page.top && documentY <= page.top + page.height);
+  return layout.pagePositions.find((page) => documentX >= page.left && documentX <= page.left + page.width && documentY >= page.top && documentY <= page.top + page.height);
 }
 
-export function projectOverlaysForVisiblePages(layout: LayoutMetrics, overlays: PdfGpuOverlayItem[], visiblePages: readonly number[], scrollTop: number, pageSizes: readonly PdfPageAbsoluteSize[]): PdfGpuOverlayProjection[] {
+export function projectOverlaysForVisiblePages(
+  layout: LayoutMetrics, overlays: PdfGpuOverlayItem[], visiblePages: readonly number[], scrollTop: number,
+  pageSizes: readonly PdfPageAbsoluteSize[] | ((pageIndex: number) => PdfPageAbsoluteSize | undefined),
+  scrollLeft = 0,
+): PdfGpuOverlayProjection[] {
+  if (!overlays.length || !visiblePages.length) return [];
   const visible = new Set(visiblePages);
   return overlays.flatMap((item) => {
     if (!visible.has(item.pageIndex)) return [];
     const page = layout.pagePositions[item.pageIndex];
-    const absoluteSize = pageSizes[item.pageIndex];
+    const absoluteSize = typeof pageSizes === 'function' ? pageSizes(item.pageIndex) : pageSizes[item.pageIndex];
     if (!page || !absoluteSize || absoluteSize.width <= 0 || absoluteSize.height <= 0) return [];
     const normalized = {
       x: item.rect.x / absoluteSize.width,
@@ -35,7 +41,11 @@ export function projectOverlaysForVisiblePages(layout: LayoutMetrics, overlays: 
       width: item.rect.width / absoluteSize.width,
       height: item.rect.height / absoluteSize.height,
     };
-    return [{ pageIndex: item.pageIndex, ...pageRectToViewportRect(page, normalized, scrollTop), borderColor: item.borderColor, fillColor: item.fillColor, fillOpacity: item.fillOpacity, comment: item.comment }];
+    const rect = pageRectToViewportRect(page, normalized, scrollTop);
+    return [{
+      pageIndex: item.pageIndex, ...rect, left: rect.left - scrollLeft,
+      borderColor: item.borderColor, fillColor: item.fillColor, fillOpacity: item.fillOpacity, comment: item.comment,
+    }];
   });
 }
 

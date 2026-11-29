@@ -6,7 +6,7 @@ import { PageRenderer } from '../render/renderer.js';
 import { detailSourceScale, detailTileVisible, previewTask, PREVIEW_DPI, visibleDetailTiles } from '../scheduler/queue.js';
 import { ProgressiveRasterScheduler } from '../scheduler/progressive.js';
 import { WorkerPoolPdfEngine } from '../engine/workerPoolEngine.js';
-import { captureSourceRect } from './capture.js';
+import { captureSourceRect, captureTile } from './capture.js';
 import { pageRotation, pageTransform, sourceBounds, sourceViewport } from './pageRotation.js';
 import { MIN_DESKEW_DEGREES } from '../engine/skew.js';
 import { PdfGpuCaptureError } from '../types.js';
@@ -39,9 +39,10 @@ export async function createPdfGpuViewer(options) {
 class PdfGpuViewerControllerImpl {
     constructor(options) {
         this.listeners = new Set();
+        this.viewportListeners = new Set();
+        this.pendingRasterPages = new Map();
         this.pageShells = new Map();
         this.pageSkews = new Map();
-        this.deskewChanged = false;
         this.layout = { pagePositions: [], totalHeight: 0, totalWidth: 0 };
         this.loadGeneration = 0;
         this.disposed = false;
@@ -63,6 +64,8 @@ class PdfGpuViewerControllerImpl {
         this.pageModeAnchorScrollTop = null;
         this.loadPreviewPages = new Set();
         this.pendingLayout = false;
+        this.pendingPaint = false;
+        this.pendingGeometry = false;
         this.minZoom = DEFAULT_MIN_ZOOM;
         this.maxZoom = DEFAULT_MAX_ZOOM;
         this.overscanPages = DEFAULT_OVERSCAN_PAGES;
@@ -71,66 +74,10 @@ class PdfGpuViewerControllerImpl {
         this.rafId = null;
         this.loadProgressRafId = null;
         this.loadReadyAnimationRunning = false;
-        this.renderCycle = () => {
-            if (this.disposed || this.state.loading || !this.manifest)
-                return;
-            const window = resolveViewportWindow(this.layout.pagePositions, this.viewport.clientHeight || 1, this.viewport.scrollTop, this.overscanPages);
-            this.windowPages = windowPageIndices(this.layout.pagePositions, window);
-            this.visiblePages = visiblePageIndices(this.layout.pagePositions, window, this.viewport.scrollTop, this.viewport.clientHeight || 1);
-            if (this.state.loadPhase === 'rendering' && !this.loadReadyAnimationRunning) {
-                this.loadPreviewPages = new Set(this.visiblePages);
-                this.updateLoadProgress();
-            }
-            // Page modes navigate by page, but the scrollbar can still move the view.
-            // If the scroll position is no longer the one our own navigation left,
-            // the user moved it: follow the page at the centre. Otherwise keep the
-            // navigated page (the last row cannot be centred, so "page at centre"
-            // alone would mislabel it). Chrome before the fix: dragged to pages 2-3
-            // while the state said 8, and PageDown went to 10.
-            const current = this.interaction.page - 1;
-            let active = current;
-            if (this.interaction.mode === 'scroll') {
-                active = this.chooseActivePage(this.visiblePages, window);
-            }
-            else {
-                const scrollTop = this.viewport.scrollTop;
-                if (this.pageModeAnchorScrollTop === null) {
-                    this.pageModeAnchorScrollTop = scrollTop;
-                }
-                else if (Math.abs(scrollTop - this.pageModeAnchorScrollTop) > 1) {
-                    active = this.chooseActivePage(this.visiblePages, window) ?? current;
-                    this.pageModeAnchorScrollTop = scrollTop;
-                }
-            }
-            const normalizedActive = active === undefined
-                ? undefined
-                : normalizeViewerPage(active + 1, this.manifest.pageCount, this.interaction.mode, this.interaction.pairing) - 1;
-            this.activePageIndex = normalizedActive;
-            this.state.visiblePages = [...this.visiblePages];
-            this.state.activePage = normalizedActive !== undefined ? normalizedActive + 1 : this.state.activePage;
-            if (normalizedActive !== undefined) {
-                this.interaction = reduceViewerInteraction(this.interaction, {
-                    type: 'setPage',
-                    page: normalizedActive + 1,
-                }).state;
-            }
-            this.applyVisibleShells();
-            this.applyCompositedFrame(this.visiblePages);
-            const activePage = normalizedActive ?? this.visiblePages[0];
-            if (activePage !== undefined) {
-                const bounds = this.viewportBounds();
-                const pages = [...this.visiblePages].sort((a, b) => Math.abs(a - activePage) - Math.abs(b - activePage));
-                this.previewCache.prune(this.previewKeepKeys());
-                this.scheduler.update({
-                    activePage,
-                    visiblePages: pages,
-                    pageCount: this.manifest.pageCount,
-                    detailTiles: () => this.detailTiles(pages, bounds),
-                });
-            }
-            this.notify();
-        };
         this.onScroll = () => {
+            const last = this.frameGeometry;
+            if (last?.top === this.viewport.scrollTop && last.left === (this.viewport.scrollLeft || 0))
+                return;
             this.scheduleUpdate(true);
         };
         this.onWheel = (event) => {
@@ -176,14 +123,10 @@ class PdfGpuViewerControllerImpl {
         this.onResize = () => {
             if (this.disposed)
                 return;
-            if (this.state.fitMode !== 'none') {
-                this.setFitMode(this.state.fitMode);
+            const { width, height } = this.viewportBounds();
+            if (this.frameGeometry?.width === width && this.frameGeometry.height === height)
                 return;
-            }
-            this.rebuildLayout();
-            this.applyVisibleShells();
-            this.applyCompositedFrame(this.visiblePages);
-            this.scheduleUpdate();
+            this.scheduleFrame();
         };
         this.container = options.container;
         this.engine = options.provider ?? options.engine;
@@ -254,7 +197,7 @@ class PdfGpuViewerControllerImpl {
                 : this.detailCache.has(task.key),
             canPrefetch: (pageIndex, anchor, bytes) => this.canPrefetch(pageIndex, anchor, bytes),
             cache: (task, raster, anchor) => this.storeRaster(task, raster, anchor),
-            changed: (pageIndex) => this.onRasterChanged(pageIndex),
+            changed: (task, accepted) => this.onRasterChanged(task, accepted),
             failed: (error) => console.error('[pdfgpu] render failed', error),
             prefetchRadius: pool ? Infinity : FALLBACK_PREFETCH_RADIUS,
             abortStale: this.engine.kind === 'webapi' || this.engine.kind === 'websocket',
@@ -305,8 +248,10 @@ class PdfGpuViewerControllerImpl {
             if (this.disposed)
                 return;
             this.state.backend = backend;
-            if (backend === 'webgpu')
-                this.scheduleUpdate();
+            if (backend === 'webgpu') {
+                this.pendingPaint = true;
+                this.scheduleFrame();
+            }
             this.notify();
         };
         await this.renderer.init(this.canvas);
@@ -326,18 +271,14 @@ class PdfGpuViewerControllerImpl {
         this.state.fitMode = 'none';
         this.baseScale = next;
         this.currentBucketDpi = this.detailDpi;
-        this.rebuildLayout();
-        this.applyVisibleShells();
-        this.scheduleUpdate();
-        this.notify();
+        this.rebuildAndRefresh();
     }
     setDeskew(enabled) {
         this.assertAlive();
         if (this.state.deskew === enabled)
             return;
         this.state.deskew = enabled;
-        this.deskewChanged = true;
-        this.scheduler.invalidateDetailTiles();
+        this.pendingGeometry = true;
         this.scheduleUpdate(true);
         this.notify();
     }
@@ -347,13 +288,15 @@ class PdfGpuViewerControllerImpl {
     zoomOut() {
         this.setZoom(this.state.zoom / DEFAULT_ZOOM_STEP);
     }
-    setViewMode(mode) {
+    setViewMode(mode, fitMode = this.state.fitMode) {
         this.assertAlive();
-        if (this.state.viewMode === mode)
+        const modeChanged = this.state.viewMode !== mode;
+        if (!modeChanged && this.state.fitMode === fitMode)
             return;
         this.state.viewMode = mode;
-        this.syncInteractionMode();
-        this.reapplyFitOrLayout();
+        if (modeChanged)
+            this.syncInteractionMode();
+        this.setFitMode(fitMode);
     }
     setSpreadPlacement(placement) {
         this.assertAlive();
@@ -378,24 +321,16 @@ class PdfGpuViewerControllerImpl {
         this.reapplyFitOrLayout();
         if (this.manifest && currentIndex !== undefined && this.state.viewMode === 'spread') {
             // Land on the first page of the new row that holds the current page.
-            const rows = spreadRows(this.manifest.pageCount, pairing);
-            const row = rows.find((r) => r.includes(currentIndex));
-            if (row)
-                this.scrollToPage(row[0]);
+            const lead = normalizeViewerPage(currentIndex + 1, this.manifest.pageCount, 'double', pairing);
+            this.scrollToPage(lead - 1);
         }
         this.notify();
     }
     setFitMode(mode) {
         this.assertAlive();
         this.state.fitMode = mode;
-        if (mode === 'width')
-            this.applyZoom(this.computeFitWidthZoom(), mode);
-        else if (mode === 'height')
-            this.applyZoom(this.computeFitHeightZoom(), mode);
-        else if (mode === 'page')
-            this.applyZoom(Math.min(this.computeFitWidthZoom(), this.computeFitHeightZoom()), mode);
-        else
-            this.rebuildAndRefresh();
+        this.applyFitScale();
+        this.rebuildAndRefresh();
     }
     setScrollMode(mode) {
         this.assertAlive();
@@ -414,6 +349,7 @@ class PdfGpuViewerControllerImpl {
         this.detailDpi = next;
         this.currentBucketDpi = next;
         this.state.detailDpi = next;
+        this.pendingPaint = true;
         this.scheduleUpdate();
         this.notify();
     }
@@ -424,21 +360,20 @@ class PdfGpuViewerControllerImpl {
         if (next === current)
             return;
         this.state.colorAdjustments = next;
-        if (this.state.backend === 'webgpu' && this.manifest && !this.state.loading)
+        if (this.state.backend === 'webgpu' && this.manifest && !this.state.loading) {
+            this.pendingPaint = true;
             this.scheduleFrame();
+        }
         this.notify();
     }
     fitWidth() {
-        this.state.fitMode = 'width';
-        this.applyZoom(this.computeFitWidthZoom(), 'width');
+        this.setFitMode('width');
     }
     fitHeight() {
-        this.state.fitMode = 'height';
-        this.applyZoom(this.computeFitHeightZoom(), 'height');
+        this.setFitMode('height');
     }
     fitPage() {
-        this.state.fitMode = 'page';
-        this.applyZoom(Math.min(this.computeFitWidthZoom(), this.computeFitHeightZoom()), 'page');
+        this.setFitMode('page');
     }
     scrollToPage(index) {
         if (!this.manifest)
@@ -463,11 +398,13 @@ class PdfGpuViewerControllerImpl {
         if (Math.abs(end.x - start.x) < minSize || Math.abs(end.y - start.y) < minSize) {
             throw new PdfGpuCaptureError('capture-too-small', `capture region must be at least ${minSize}x${minSize}px`);
         }
-        const scrollTop = this.viewport.scrollTop;
-        const page = findPageAtViewportPoint(this.layout, start, scrollTop);
-        const endPage = findPageAtViewportPoint(this.layout, end, scrollTop);
-        if (!page || !endPage || page.index !== endPage.index)
+        const { left: scrollLeft, top: scrollTop } = this.viewportBounds();
+        const positionedPage = findPageAtViewportPoint(this.layout, start, scrollTop, scrollLeft);
+        const endPage = findPageAtViewportPoint(this.layout, end, scrollTop, scrollLeft);
+        if (!positionedPage || !endPage || positionedPage.index !== endPage.index) {
             throw new PdfGpuCaptureError('invalid-coordinates', 'capture region must stay within one page');
+        }
+        const page = { ...positionedPage, left: positionedPage.left - scrollLeft };
         const manifestPage = this.manifest?.pages[page.index];
         if (!manifestPage)
             throw new PdfGpuCaptureError('invalid-coordinates', 'page is not available');
@@ -481,11 +418,16 @@ class PdfGpuViewerControllerImpl {
         const rect = rotation ? screenRectToAbsoluteRect(page, { x: source.left, y: source.top }, { x: source.left + source.width, y: source.top + source.height }, scrollTop, widthPts, heightPts) : displayRect;
         if (rect.width <= 0 || rect.height <= 0)
             throw new PdfGpuCaptureError('invalid-coordinates', 'capture region is empty');
-        if (this.state.renderQuality === 'preview')
+        const region = this.engine.renderRegion?.bind(this.engine);
+        if (!region && this.state.renderQuality === 'preview') {
             throw new PdfGpuCaptureError('high-resolution-not-ready', 'high-resolution page is still loading');
+        }
         const scale = dpi / 72;
         const generation = this.loadGeneration;
-        const raster = await this.engine.renderPreview({ pageIndex: page.index, dpi, signal: options.signal });
+        const request = region ? captureTile(page.index, dpi, rect, widthPts, heightPts, options.signal) : undefined;
+        const raster = request && region
+            ? await region(request)
+            : await this.engine.renderPreview({ pageIndex: page.index, dpi, signal: options.signal });
         try {
             if (options.signal?.aborted || this.disposed || generation !== this.loadGeneration) {
                 throw new DOMException('capture aborted', 'AbortError');
@@ -498,18 +440,24 @@ class PdfGpuViewerControllerImpl {
                 throw new PdfGpuCaptureError('high-resolution-not-ready', 'capture canvas is unavailable');
             context.fillStyle = '#ffffff';
             context.fillRect(0, 0, canvas.width, canvas.height);
+            const fullRaster = request
+                ? { width: Math.max(1, Math.round(widthPts * raster.dpi / 72)), height: Math.max(1, Math.round(heightPts * raster.dpi / 72)) }
+                : raster;
+            const tileX = raster.tileX ?? request?.tileX ?? 0;
+            const tileY = raster.tileY ?? request?.tileY ?? 0;
             if (rotation) {
                 context.scale(canvas.width / selection.width, canvas.height / selection.height);
                 context.translate(-selection.left, -selection.top);
                 context.translate(rotation.centerX, rotation.centerY);
                 context.rotate(rotation.radians);
                 context.translate(-rotation.centerX, -rotation.centerY);
-                context.drawImage(raster.source, page.left, page.top - scrollTop, page.width, page.height);
+                const scaleX = page.width / fullRaster.width;
+                const scaleY = page.height / fullRaster.height;
+                context.drawImage(raster.source, page.left + tileX * scaleX, page.top - scrollTop + tileY * scaleY, raster.width * scaleX, raster.height * scaleY);
             }
             else {
-                // Providers may return a raster at a different DPI than requested.
-                const { sx, sy, sw, sh } = captureSourceRect(rect, raster, widthPts, heightPts);
-                context.drawImage(raster.source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+                const { sx, sy, sw, sh } = captureSourceRect(rect, fullRaster, widthPts, heightPts);
+                context.drawImage(raster.source, sx - tileX, sy - tileY, sw, sh, 0, 0, canvas.width, canvas.height);
             }
             const dataUrl = canvas.toDataURL('image/png');
             return { pageIndex: page.index, rect, imageBase64: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: 'image/png', quality: 'high-resolution', dpi };
@@ -524,19 +472,22 @@ class PdfGpuViewerControllerImpl {
         const source = this.manifest?.pages[pageIndex];
         if (!page || !source || source.widthPts <= 0 || source.heightPts <= 0)
             return undefined;
-        return pageTransform(page, source.widthPts, source.heightPts, this.viewport.scrollTop, this.skewFor(pageIndex));
+        return pageTransform({ ...page, left: page.left - (this.viewport.scrollLeft || 0) }, source.widthPts, source.heightPts, this.viewport.scrollTop, this.skewFor(pageIndex));
     }
     projectOverlays(overlays) {
-        const scrollTop = this.viewport.scrollTop;
-        const projections = projectOverlaysForVisiblePages(this.layout, overlays, this.state.visiblePages, scrollTop, this.manifest?.pages.map((page) => ({ width: page.widthPts, height: page.heightPts })) ?? []);
+        const { left, top } = this.viewportBounds();
+        const projections = projectOverlaysForVisiblePages(this.layout, overlays, this.state.visiblePages, top, (index) => {
+            const page = this.manifest?.pages[index];
+            return page && { width: page.widthPts, height: page.heightPts };
+        }, left);
         if (!this.state.deskew)
             return projections;
         return projections.map((projection) => {
             const skew = this.skewFor(projection.pageIndex);
             if (!skew)
                 return projection;
-            const { radians, centerX, centerY } = pageRotation(this.layout.pagePositions[projection.pageIndex], scrollTop, skew);
-            return { ...projection, rotation: { radians, centerX, centerY } };
+            const { radians, centerX, centerY } = pageRotation(this.layout.pagePositions[projection.pageIndex], top, skew);
+            return { ...projection, rotation: { radians, centerX: centerX - left, centerY } };
         });
     }
     getState() {
@@ -548,6 +499,11 @@ class PdfGpuViewerControllerImpl {
         return () => {
             this.listeners.delete(listener);
         };
+    }
+    subscribeViewport(listener) {
+        this.viewportListeners.add(listener);
+        listener();
+        return () => { this.viewportListeners.delete(listener); };
     }
     dispose() {
         // Idempotent: the controller owns the provider and disposes it below, so
@@ -568,16 +524,20 @@ class PdfGpuViewerControllerImpl {
         this.scheduler.reset();
         this.unsubscribeSlots?.();
         this.listeners.clear();
+        this.viewportListeners.clear();
+        this.pendingRasterPages.clear();
         this.viewport.removeEventListener('scroll', this.onScroll);
         this.viewport.removeEventListener('wheel', this.onWheel);
         this.viewport.removeEventListener('keydown', this.onKeyDown);
-        window.removeEventListener('resize', this.onResize);
+        this.resizeObserver?.disconnect();
+        if (!this.resizeObserver)
+            window.removeEventListener('resize', this.onResize);
         this.renderer.dispose();
         this.engine.dispose();
         this.previewCache.clear();
         this.detailCache.clear();
         this.pageSkews.clear();
-        this.deskewChanged = false;
+        this.pendingGeometry = false;
         this.clearShells();
         this.manifest = null;
         this.state = {
@@ -614,6 +574,7 @@ class PdfGpuViewerControllerImpl {
         this.assertAlive();
         const token = ++this.loadGeneration;
         this.scheduler.reset();
+        this.pendingRasterPages.clear();
         if (this.loadProgressRafId !== null) {
             cancelAnimationFrame(this.loadProgressRafId);
             this.loadProgressRafId = null;
@@ -622,7 +583,7 @@ class PdfGpuViewerControllerImpl {
         this.previewCache.clear();
         this.detailCache.clear();
         this.pageSkews.clear();
-        this.deskewChanged = false;
+        this.pendingGeometry = false;
         this.clearShells();
         this.manifest = null;
         this.state.loading = true;
@@ -665,6 +626,7 @@ class PdfGpuViewerControllerImpl {
             this.state.loadPhase = 'rendering';
             this.state.loadProgressDeterminate = true;
             this.animateLoadProgressTo(LOAD_PARSE_PROGRESS);
+            this.applyFitScale();
             this.rebuildLayout();
             this.activePageIndex = manifest.pageCount > 0 ? 0 : undefined;
             this.state.activePage = this.activePageIndex !== undefined ? this.activePageIndex + 1 : undefined;
@@ -690,8 +652,70 @@ class PdfGpuViewerControllerImpl {
             throw error;
         }
     }
+    renderCycle(bounds, geometryChanged) {
+        if (!this.manifest)
+            return;
+        const window = resolveViewportWindow(this.layout.pagePositions, bounds.height, bounds.top, this.overscanPages);
+        this.windowPages = windowPageIndices(this.layout.pagePositions, window);
+        this.visiblePages = visiblePageIndices(this.layout.pagePositions, window, bounds.top, bounds.height, bounds.left ?? 0, bounds.width);
+        if (this.state.loadPhase === 'rendering' && !this.loadReadyAnimationRunning) {
+            this.loadPreviewPages = new Set(this.visiblePages);
+            this.updateLoadProgress();
+        }
+        // Page modes navigate by page, but the scrollbar can still move the view.
+        // If the scroll position is no longer the one our own navigation left,
+        // the user moved it: follow the page at the centre. Otherwise keep the
+        // navigated page (the last row cannot be centred, so "page at centre"
+        // alone would mislabel it). Chrome before the fix: dragged to pages 2-3
+        // while the state said 8, and PageDown went to 10.
+        const current = this.interaction.page - 1;
+        let active = current;
+        if (this.interaction.mode === 'scroll') {
+            active = this.chooseActivePage(this.visiblePages, window);
+        }
+        else {
+            const scrollTop = this.viewport.scrollTop;
+            if (this.pageModeAnchorScrollTop === null) {
+                this.pageModeAnchorScrollTop = scrollTop;
+            }
+            else if (Math.abs(scrollTop - this.pageModeAnchorScrollTop) > 1) {
+                active = this.chooseActivePage(this.visiblePages, window) ?? current;
+                this.pageModeAnchorScrollTop = scrollTop;
+            }
+        }
+        const normalizedActive = active === undefined
+            ? undefined
+            : normalizeViewerPage(active + 1, this.manifest.pageCount, this.interaction.mode, this.interaction.pairing) - 1;
+        this.activePageIndex = normalizedActive;
+        this.state.visiblePages = this.visiblePages;
+        this.state.activePage = normalizedActive !== undefined ? normalizedActive + 1 : this.state.activePage;
+        if (normalizedActive !== undefined) {
+            this.interaction = reduceViewerInteraction(this.interaction, {
+                type: 'setPage',
+                page: normalizedActive + 1,
+            }).state;
+        }
+        if (geometryChanged)
+            this.applyVisibleShells();
+        const activePage = normalizedActive ?? this.visiblePages[0];
+        if (activePage !== undefined) {
+            const pages = [...this.visiblePages].sort((a, b) => Math.abs(a - activePage) - Math.abs(b - activePage));
+            this.previewCache.prune(this.previewKeepKeys());
+            this.scheduler.update({
+                activePage,
+                visiblePages: pages,
+                pageCount: this.manifest.pageCount,
+                detailTiles: () => this.detailTiles(pages, bounds),
+            });
+        }
+    }
     viewportBounds() {
-        return { top: this.viewport.scrollTop, width: this.viewport.clientWidth || 1, height: this.viewport.clientHeight || 1 };
+        return {
+            left: this.viewport.scrollLeft || 0,
+            top: Math.max(0, this.viewport.scrollTop || 0),
+            width: this.viewport.clientWidth || 1,
+            height: this.viewport.clientHeight || 1,
+        };
     }
     detailTiles(visiblePages, bounds) {
         const dpi = this.currentBucketDpi;
@@ -747,12 +771,15 @@ class PdfGpuViewerControllerImpl {
     detailKeepKeys(bounds) {
         const keep = new Set();
         const scale = detailSourceScale(this.currentBucketDpi, this.baseScale);
-        for (const entry of this.detailCache.values()) {
-            if (entry.dpi !== this.currentBucketDpi || !this.visiblePages.includes(entry.pageIndex))
+        for (const pageIndex of this.visiblePages) {
+            const page = this.layout.pagePositions[pageIndex];
+            if (!page)
                 continue;
-            const page = this.layout.pagePositions[entry.pageIndex];
-            if (page && detailTileVisible(entry, page, sourceViewport(page, bounds, this.skewFor(entry.pageIndex)), scale))
-                keep.add(entry.key);
+            const area = sourceViewport(page, bounds, this.skewFor(pageIndex));
+            for (const entry of this.detailCache.pageEntries(pageIndex)) {
+                if (entry.dpi === this.currentBucketDpi && detailTileVisible(entry, page, area, scale))
+                    keep.add(entry.key);
+            }
         }
         return keep;
     }
@@ -769,7 +796,7 @@ class PdfGpuViewerControllerImpl {
             const skew = Math.abs(degrees) >= MIN_DESKEW_DEGREES && Math.abs(degrees) <= 3 ? degrees : 0;
             this.pageSkews.set(task.pageIndex, skew);
             if (skew) {
-                this.deskewChanged = true;
+                this.pendingGeometry = true;
                 this.scheduler.invalidateDetailTiles();
             }
         }
@@ -792,34 +819,41 @@ class PdfGpuViewerControllerImpl {
         }, keep);
         return true;
     }
-    onRasterChanged(pageIndex) {
-        this.applyShellState(pageIndex);
-        if (!this.pendingLayout && this.visiblePages.includes(pageIndex))
-            this.applyCompositedFrame(this.visiblePages);
-        this.updateLoadProgress();
-        this.notify();
+    onRasterChanged(task, accepted) {
+        if (accepted && (this.visiblePages.includes(task.pageIndex) || this.pageShells.has(task.pageIndex))) {
+            if (this.pendingRasterPages.get(task.pageIndex) !== 'preview') {
+                this.pendingRasterPages.set(task.pageIndex, task.kind);
+            }
+            this.scheduleFrame();
+        }
+        if (task.kind === 'preview' && this.state.loadPhase === 'rendering') {
+            this.updateLoadProgress();
+            this.notify();
+        }
     }
     applyVisibleShells() {
         if (!this.manifest)
             return;
         const keep = this.computeShellWindowPages([...this.windowPages, ...this.visiblePages], this.activePageIndex);
         const keepSet = new Set(keep);
-        const seen = new Set(keep);
         for (const index of keep) {
-            this.getOrCreateShell(index);
             const position = this.layout.pagePositions[index];
             if (!position)
                 continue;
-            const shell = this.pageShells.get(index);
-            if (!shell)
-                continue;
-            shell.style.top = `${Math.round(position.top)}px`;
-            shell.style.left = `${Math.round(position.left)}px`;
-            shell.style.width = `${Math.round(position.width)}px`;
-            shell.style.height = `${Math.max(1, Math.round(position.height))}px`;
-            shell.style.position = 'absolute';
-            shell.dataset.pageIndex = String(index);
-            this.updateShellStateByContent(index, this.pageHasDetail(index) ? 'detail' : this.pageHasPreview(index) ? 'preview' : 'idle');
+            const shell = this.getOrCreateShell(index);
+            const left = `${Math.round(position.left)}px`;
+            const top = `${Math.round(position.top)}px`;
+            const width = `${Math.round(position.width)}px`;
+            const height = `${Math.max(1, Math.round(position.height))}px`;
+            if (shell.style.left !== left)
+                shell.style.left = left;
+            if (shell.style.top !== top)
+                shell.style.top = top;
+            if (shell.style.width !== width)
+                shell.style.width = width;
+            if (shell.style.height !== height)
+                shell.style.height = height;
+            this.applyShellState(index);
             if (!shell.parentElement) {
                 this.content.appendChild(shell);
             }
@@ -829,18 +863,12 @@ class PdfGpuViewerControllerImpl {
                 shell.remove();
                 this.pageShells.delete(pageIndex);
             }
-            else if (!seen.has(pageIndex)) {
-                seen.add(pageIndex);
-            }
         }
     }
-    applyCompositedFrame(visiblePages) {
+    applyCompositedFrame(visiblePages, bounds, appendDetail) {
         if (!this.manifest)
             return;
-        const width = Math.max(1, Math.ceil(this.viewport.clientWidth || 1));
-        const height = Math.max(1, Math.ceil(this.viewport.clientHeight || 1));
-        const viewportTop = Math.max(0, this.viewport.scrollTop || 0);
-        const bounds = { top: viewportTop, width, height };
+        const { width, height, top: viewportTop, left: viewportLeft } = bounds;
         // Resize only when the viewport changed. Measured in Chrome before this
         // guard: 550 assignments over 275 frames, every one with the value the
         // canvas already had (0 real resizes, 0 context reconfigures). Clearing
@@ -863,30 +891,15 @@ class PdfGpuViewerControllerImpl {
             this.canvas.style.transform = 'none';
         }
         const tiles = [];
-        const visibleSet = new Set(visiblePages);
-        const detailByPage = new Map();
         const sourceScale = detailSourceScale(this.currentBucketDpi, this.baseScale);
-        for (const entry of this.detailCache.values()) {
-            if (!visibleSet.has(entry.pageIndex))
-                continue;
-            if (entry.dpi !== this.currentBucketDpi)
-                continue;
-            const page = this.layout.pagePositions[entry.pageIndex];
-            if (!page || !detailTileVisible(entry, page, sourceViewport(page, bounds, this.skewFor(entry.pageIndex)), sourceScale))
-                continue;
-            const pageEntries = detailByPage.get(entry.pageIndex);
-            if (pageEntries)
-                pageEntries.push(entry);
-            else
-                detailByPage.set(entry.pageIndex, [entry]);
-        }
+        let frameHasDetail = false;
         for (const pageIndex of visiblePages) {
             const page = this.layout.pagePositions[pageIndex];
             if (!page)
                 continue;
-            const pageLeft = page.left;
+            const pageLeft = page.left - viewportLeft;
             const skew = this.skewFor(pageIndex);
-            const rotation = skew ? pageRotation(page, viewportTop, skew) : undefined;
+            const rotation = skew ? pageRotation({ ...page, left: pageLeft }, viewportTop, skew) : undefined;
             const preview = this.previewCache.get(previewTask(pageIndex).key);
             if (preview) {
                 tiles.push({
@@ -898,8 +911,12 @@ class PdfGpuViewerControllerImpl {
                     rotation,
                 });
             }
-            const detail = detailByPage.get(pageIndex);
-            for (const entry of detail ?? []) {
+            const area = sourceViewport(page, bounds, skew);
+            let hasDetail = false;
+            for (const entry of this.detailCache.pageEntries(pageIndex)) {
+                if (entry.dpi !== this.currentBucketDpi || !detailTileVisible(entry, page, area, sourceScale))
+                    continue;
+                hasDetail = true;
                 const scale = 1 / sourceScale;
                 const source = this.manifest?.pages[pageIndex];
                 if (rotation && source) {
@@ -912,6 +929,7 @@ class PdfGpuViewerControllerImpl {
                         width: entry.width * scaleX,
                         height: entry.height * scaleY,
                         rotation,
+                        detail: true,
                     });
                     continue;
                 }
@@ -920,22 +938,25 @@ class PdfGpuViewerControllerImpl {
                     left: Math.round(pageLeft + entry.tileX * scale),
                     top: Math.round(page.top + entry.tileY * scale - viewportTop),
                     width: Math.max(1, Math.round(entry.width * scale)),
-                    height: Math.max(1, Math.round(entry.height * scale))
+                    height: Math.max(1, Math.round(entry.height * scale)),
+                    detail: true,
                 });
             }
-            this.updateShellStateByContent(pageIndex, detail?.length ? 'detail' : preview ? 'preview' : 'idle');
+            frameHasDetail || (frameHasDetail = hasDetail);
+            this.updateShellStateByContent(pageIndex, hasDetail ? 'detail' : preview ? 'preview' : 'idle');
         }
-        if (detailByPage.size > 0) {
+        if (frameHasDetail) {
             this.state.renderQuality = 'detail';
         }
-        else if (visiblePages.length) {
-            this.state.renderQuality = 'preview';
+        else {
+            this.state.renderQuality = visiblePages.length ? 'preview' : 'idle';
         }
         this.renderer.render(this.canvas, {
             width,
             height,
             tiles,
-            colorAdjustments: this.state.colorAdjustments
+            colorAdjustments: this.state.colorAdjustments,
+            appendDetail,
         });
         this.state.backend = this.renderer.state;
     }
@@ -1009,11 +1030,15 @@ class PdfGpuViewerControllerImpl {
         this.loadProgressRafId = requestAnimationFrame(tick);
     }
     pageHasDetail(pageIndex) {
-        return this.detailCache.values().some((entry) => entry.pageIndex === pageIndex && entry.dpi === this.currentBucketDpi);
+        for (const entry of this.detailCache.pageEntries(pageIndex)) {
+            if (entry.dpi === this.currentBucketDpi)
+                return true;
+        }
+        return false;
     }
     updateShellStateByContent(pageIndex, state) {
         const shell = this.pageShells.get(pageIndex);
-        if (!shell)
+        if (!shell || shell.dataset.renderState === state)
             return;
         shell.dataset.renderState = state;
         shell.style.background = state === 'idle' ? '#fff' : 'transparent';
@@ -1029,8 +1054,8 @@ class PdfGpuViewerControllerImpl {
             return existing;
         const shell = document.createElement('div');
         shell.dataset.pdfgpuPageShell = 'true';
+        shell.dataset.pageIndex = String(pageIndex);
         shell.setAttribute('data-testid', 'pdfgpu-page-shell');
-        shell.setAttribute('data-page-index', String(pageIndex));
         shell.dataset.renderState = 'idle';
         shell.style.position = 'absolute';
         shell.style.pointerEvents = 'none';
@@ -1090,20 +1115,18 @@ class PdfGpuViewerControllerImpl {
         this.content.style.height = `${Math.max(1, this.layout.totalHeight)}px`;
         return this.layout;
     }
-    applyZoom(value, fitMode) {
-        this.assertAlive();
-        const next = clamp(this.minZoom, this.maxZoom, value);
+    applyFitScale() {
+        const mode = this.state.fitMode;
+        if (mode === 'none')
+            return;
+        const width = mode !== 'height' ? this.computeFitWidthZoom() : Infinity;
+        const height = mode !== 'width' ? this.computeFitHeightZoom() : Infinity;
+        const next = clamp(this.minZoom, this.maxZoom, Math.min(width, height));
         if (!Number.isFinite(next) || next <= 0)
             return;
-        if (next === this.state.zoom && this.state.fitMode === fitMode) {
-            this.rebuildAndRefresh();
-            return;
-        }
         this.state.zoom = next;
-        this.state.fitMode = fitMode;
         this.baseScale = next;
         this.currentBucketDpi = this.detailDpi;
-        this.rebuildAndRefresh();
     }
     reapplyFitOrLayout() {
         if (this.state.fitMode !== 'none') {
@@ -1114,7 +1137,6 @@ class PdfGpuViewerControllerImpl {
     }
     rebuildAndRefresh() {
         this.rebuildLayout();
-        this.applyVisibleShells();
         this.scheduleUpdate();
         this.notify();
     }
@@ -1207,14 +1229,46 @@ class PdfGpuViewerControllerImpl {
             return;
         this.rafId = requestAnimationFrame(() => {
             this.rafId = null;
-            if (this.pendingLayout) {
+            if (this.disposed || this.state.loading || !this.manifest)
+                return;
+            const bounds = this.viewportBounds();
+            const last = this.frameGeometry;
+            const sizeChanged = !last || last.width !== bounds.width || last.height !== bounds.height;
+            if (last && sizeChanged) {
+                if (last.width !== bounds.width || this.state.fitMode !== 'none') {
+                    this.applyFitScale();
+                    this.rebuildLayout();
+                }
+                this.scheduler.invalidate();
+                this.pendingLayout = true;
+            }
+            const geometryChanged = this.pendingGeometry || sizeChanged
+                || last.layout !== this.layout || last.left !== bounds.left || last.top !== bounds.top;
+            this.frameGeometry = { ...bounds, layout: this.layout };
+            this.pendingGeometry = false;
+            if (this.pendingLayout || geometryChanged) {
                 this.pendingLayout = false;
-                this.renderCycle();
+                this.renderCycle(bounds, geometryChanged);
             }
-            else if (!this.disposed && !this.state.loading && this.renderer.state === 'webgpu') {
-                this.applyCompositedFrame(this.visiblePages);
-                this.notify();
+            let visibleRasterChanged = false;
+            let visiblePreviewChanged = false;
+            for (const [index, kind] of this.pendingRasterPages) {
+                if (this.visiblePages.includes(index)) {
+                    visibleRasterChanged = true;
+                    visiblePreviewChanged || (visiblePreviewChanged = kind === 'preview');
+                }
+                else if (this.pageShells.has(index))
+                    this.applyShellState(index);
             }
+            this.pendingRasterPages.clear();
+            const fullPaint = geometryChanged || this.pendingPaint || visiblePreviewChanged;
+            this.pendingPaint = false;
+            if (fullPaint || visibleRasterChanged) {
+                this.applyCompositedFrame(this.visiblePages, bounds, !fullPaint);
+            }
+            this.notify();
+            if (geometryChanged)
+                this.viewportListeners.forEach((listener) => listener());
         });
     }
     notify() {
@@ -1225,19 +1279,23 @@ class PdfGpuViewerControllerImpl {
         // renderCycle calls this on every animation frame while scrolling. Skip
         // listeners when nothing observable changed, so a React consumer does not
         // re-render the whole app once per frame with an identical state.
-        if (!this.deskewChanged && this.snapshot && sameViewerState(this.snapshot, next))
+        if (sameViewerState(this.snapshot, next))
             return;
-        this.deskewChanged = false;
         this.snapshot = next;
         this.listeners.forEach((listener) => listener(this.snapshot));
     }
     bindEvents() {
-        this.viewport.addEventListener('scroll', this.onScroll);
+        this.viewport.addEventListener('scroll', this.onScroll, { passive: true });
         this.viewport.addEventListener('wheel', this.onWheel, { passive: false });
         // Keyboard paging (PageUp/PageDown/arrows in single/double). The reducer
         // already handled 'key' events, but nothing dispatched them.
         this.viewport.addEventListener('keydown', this.onKeyDown);
-        window.addEventListener('resize', this.onResize);
+        if (typeof ResizeObserver === 'function') {
+            this.resizeObserver = new ResizeObserver(this.onResize);
+            this.resizeObserver.observe(this.viewport);
+        }
+        else
+            window.addEventListener('resize', this.onResize);
     }
     setContainerAria() {
         this.viewport.style.position = this.viewport.style.position || 'relative';

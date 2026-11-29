@@ -1,7 +1,8 @@
 import { normalizeDetailDpi } from './dpi.js';
 import { clamp, ensurePdfium, PdfiumDocument, TILE_SIZE } from './pdfiumCore.js';
 import { WorkerPoolPdfEngine } from './workerPoolEngine.js';
-export async function sourceToBytes(source, onProgress) {
+export async function sourceToBytes(source, onProgress, signal) {
+    signal?.throwIfAborted();
     const reportComplete = (length) => onProgress?.({ loadedBytes: length, totalBytes: length, ratio: 1 });
     if (source instanceof Uint8Array) {
         reportComplete(source.byteLength);
@@ -14,36 +15,44 @@ export async function sourceToBytes(source, onProgress) {
     }
     if (source instanceof Blob || source instanceof File) {
         const bytes = new Uint8Array(await source.arrayBuffer());
+        signal?.throwIfAborted();
         reportComplete(bytes.byteLength);
         return bytes;
     }
     if (source instanceof URL || typeof source === 'string') {
-        const response = await fetch(source instanceof URL ? source.toString() : source);
+        const response = await fetch(source instanceof URL ? source.toString() : source, { signal });
         if (!response.ok)
             throw new Error(`failed to fetch document: ${response.status}`);
         const header = response.headers.get('content-length');
         const totalBytes = header ? Number.parseInt(header, 10) : undefined;
         if (!response.body) {
             const bytes = new Uint8Array(await response.arrayBuffer());
+            signal?.throwIfAborted();
             onProgress?.({ loadedBytes: bytes.byteLength, totalBytes: totalBytes ?? bytes.byteLength, ratio: 1 });
             return bytes;
         }
         const reader = response.body.getReader();
         const chunks = [];
         let loadedBytes = 0;
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done)
-                break;
-            if (!value)
-                continue;
-            chunks.push(value);
-            loadedBytes += value.byteLength;
-            onProgress?.({
-                loadedBytes,
-                totalBytes,
-                ratio: totalBytes && totalBytes > 0 ? Math.min(1, loadedBytes / totalBytes) : undefined,
-            });
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                signal?.throwIfAborted();
+                if (done)
+                    break;
+                if (!value)
+                    continue;
+                chunks.push(value);
+                loadedBytes += value.byteLength;
+                onProgress?.({
+                    loadedBytes,
+                    totalBytes,
+                    ratio: totalBytes && totalBytes > 0 ? Math.min(1, loadedBytes / totalBytes) : undefined,
+                });
+            }
+        }
+        finally {
+            reader.releaseLock();
         }
         const bytes = new Uint8Array(loadedBytes);
         let offset = 0;
@@ -100,7 +109,12 @@ class MainThreadPdfEngine {
             throw new Error('engine is disposed');
         const token = ++this.generation;
         this.manifest = null;
-        const bytes = await sourceToBytes(source, onProgress);
+        this.download?.abort();
+        const download = this.download = new AbortController();
+        const bytes = await sourceToBytes(source, onProgress, download.signal).finally(() => {
+            if (this.download === download)
+                this.download = undefined;
+        });
         if (token !== this.generation)
             throw new DOMException('open aborted', 'AbortError');
         const manifest = await this.document.open(bytes);
@@ -120,9 +134,15 @@ class MainThreadPdfEngine {
         this.assertPage(request.pageIndex);
         return this.document.renderTile(normalizeTileRequest(request));
     }
+    async renderRegion(request) {
+        this.assertPage(request.pageIndex);
+        return this.document.renderTile(request);
+    }
     async dispose() {
         this.disposed = true;
         this.generation += 1;
+        this.download?.abort();
+        this.download = undefined;
         this.manifest = null;
         await this.document.dispose();
     }

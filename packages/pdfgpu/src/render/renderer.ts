@@ -39,6 +39,7 @@ export type RenderedTile = {
   width: number;
   height: number;
   rotation?: PageRotation;
+  detail?: boolean;
 };
 
 export type Frame = {
@@ -46,8 +47,11 @@ export type Frame = {
   height: number;
   tiles: RenderedTile[];
   colorAdjustments?: PdfGpuColorAdjustmentState;
+  /** Only visible detail tiles changed and the previously composited pixels still match. */
+  appendDetail?: boolean;
 };
 
+const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
 const GPU_TEXTURE_USAGE_COPY_DST = 0x02;
 const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
 const GPU_TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
@@ -56,6 +60,14 @@ const GPU_BUFFER_USAGE_VERTEX = 0x20;
 const GPU_BUFFER_USAGE_UNIFORM = 0x40;
 
 const VERTEX_STRIDE = 4;
+const DEVICE_RETRY_DELAYS = [0, 100, 250] as const;
+const DEVICE_STABLE_MS = 5_000;
+const MAX_RETAINED_FRAME_PIXELS = 4096 * 4096;
+
+function scheduleRecovery(callback: () => void, delay: number): () => void {
+  const timer = setTimeout(callback, delay);
+  return () => clearTimeout(timer);
+}
 
 function getNavigatorGpu(): WebGpuLike | null {
   if (typeof navigator === 'undefined') return null;
@@ -120,7 +132,10 @@ function vertexData(tile: Rect & { rotation?: PageRotation }, frameWidth: number
 }
 
 export class PageRenderer {
-  constructor(private readonly transparentBackground = false) {}
+  constructor(
+    private readonly transparentBackground = false,
+    private readonly scheduleDeviceRecovery = scheduleRecovery,
+  ) {}
 
   private _backend: 'webgpu' | 'unsupported' | 'error' = 'unsupported';
   private initError = '';
@@ -148,6 +163,9 @@ export class PageRenderer {
   private canvasBoundToWebGpu = false;
   private disposed = false;
   private recoveryGeneration = 0;
+  private recoveryAttempts = 0;
+  private deviceOpenedAt = 0;
+  private cancelRecovery?: () => void;
   private loggedUndrawable = false;
   /** Reports loss and the outcome of device recovery to the viewer. */
   onBackendChange: ((backend: PdfGpuBackend) => void) | null = null;
@@ -183,6 +201,14 @@ export class PageRenderer {
    */
   private vertexBuffer: WebGpuBufferLike | null = null;
   private vertexBufferBytes = 0;
+  private retainedFrame?: {
+    texture: WebGpuTextureLike;
+    view: WebGpuTextureViewLike;
+    width: number;
+    height: number;
+    sources: Set<PdfImageSource>;
+  };
+  private retainFailed = false;
 
   async init(canvas: HTMLCanvasElement): Promise<'webgpu' | 'unsupported' | 'error'> {
     if (this.disposed || this.isInitialized) return this._backend;
@@ -238,6 +264,9 @@ export class PageRenderer {
         entries: [{ binding: 0, resource: { buffer: this.colorUniformBuffer } }]
       });
       this._backend = 'webgpu';
+      this.initError = '';
+      this.retainFailed = false;
+      this.deviceOpenedAt = performance.now();
       console.info('[pdfgpu] webgpu renderer initialized', { format: this.format });
     } catch (error) {
       if (this.disposed) return this._backend;
@@ -271,6 +300,19 @@ export class PageRenderer {
 
     if (this._backend === 'webgpu' && this.device && this.context && this.pipeline && this.sampler) {
       try {
+        if (frame.appendDetail && !this.retainFailed && frame.width * frame.height <= MAX_RETAINED_FRAME_PIXELS
+          && frame.tiles.every((tile) => !tile.rotation)) {
+          try {
+            this.renderWebGpu(frame, true);
+            return;
+          } catch (error) {
+            this.retainFailed = true;
+            this.releaseRetainedFrame();
+            console.warn('[pdfgpu] retained frame unavailable; using direct composition', error);
+          }
+        }
+        if (this.retainedFrame?.width !== frame.width || this.retainedFrame.height !== frame.height) this.releaseRetainedFrame();
+        else this.retainedFrame.sources.clear();
         this.renderWebGpu(frame);
         return;
       } catch (error) {
@@ -352,9 +394,12 @@ export class PageRenderer {
     void lost.then((info) => {
       if (this.disposed || this.device !== device) return;
       if (info?.reason === 'destroyed') return;
-      console.warn('[pdfgpu] webgpu device lost; rebuilding', info?.reason, info?.message);
+      if (performance.now() - this.deviceOpenedAt >= DEVICE_STABLE_MS) this.recoveryAttempts = 0;
+      const delay = DEVICE_RETRY_DELAYS[this.recoveryAttempts++];
+      console.warn('[pdfgpu] webgpu device lost', info?.reason, info?.message);
       this.gpuTextures.clear();
       this.gpuBytes = 0;
+      this.retainedFrame = undefined;
       this.vertexBuffer = null;
       this.vertexBufferBytes = 0;
       this.clearColorResources();
@@ -366,21 +411,29 @@ export class PageRenderer {
       this.isInitialized = false;
       this.loggedUndrawable = false;
       const generation = ++this.recoveryGeneration;
+      this.onBackendChange?.(this._backend);
       const canvas = this.targetCanvas;
-      if (canvas) {
+      if (!canvas || delay === undefined || this.disposed) return;
+      const retry = () => {
+        this.cancelRecovery = undefined;
+        if (this.disposed || generation !== this.recoveryGeneration) return;
         void this.init(canvas).then(() => {
           if (this.disposed || generation !== this.recoveryGeneration) return;
           if (this._backend === 'webgpu') this.onBackendChange?.(this._backend);
         });
-      }
-      this.onBackendChange?.(this._backend);
+      };
+      if (delay === 0) retry();
+      else this.cancelRecovery = this.scheduleDeviceRecovery(retry, delay);
     });
   }
 
   dispose() {
     this.disposed = true;
+    this.cancelRecovery?.();
+    this.cancelRecovery = undefined;
     this.onBackendChange = null;
     this.releaseAllTextures();
+    this.releaseRetainedFrame();
     this.releaseVertexBuffer();
     this.colorUniformBuffer?.destroy();
     this.clearColorResources();
@@ -395,21 +448,28 @@ export class PageRenderer {
     this.frameContext = null;
   }
 
-  private renderWebGpu(frame: Frame) {
+  private renderWebGpu(frame: Frame, retain = false) {
     if (!this.device || !this.context || !this.pipeline || !this.sampler || !this.colorUniformBuffer || !this.colorBindGroup) return;
+    const retained = retain ? this.getRetainedFrame(frame.width, frame.height) : undefined;
+    const sources = retained?.sources;
+    const append = !!sources?.size;
+    const tiles = append
+      ? frame.tiles.filter((tile) => tile.detail && !sources.has(tile.source))
+      : frame.tiles;
+    if (append && !tiles.length) return;
 
     // Resolve every tile's texture and pack all vertex data into one array
     // before the pass starts, so the pass itself allocates nothing.
     const drawable: { bindGroup: WebGpuBindGroupLike; firstVertex: number; clip?: Rect }[] = [];
     let paperClips: Set<Rect> | undefined;
     if (this.transparentBackground) {
-      for (const { rotation } of frame.tiles) {
+      for (const { rotation } of tiles) {
         if (rotation) (paperClips ??= new Set()).add(rotation.clip);
       }
     }
-    const vertices = new Float32Array((frame.tiles.length + (paperClips?.size ?? 0)) * 6 * VERTEX_STRIDE);
+    const vertices = new Float32Array((tiles.length + (paperClips?.size ?? 0)) * 6 * VERTEX_STRIDE);
     let vertexCursor = 0;
-    for (const tile of frame.tiles) {
+    for (const tile of tiles) {
       const entry = this.getOrCreateTexture(tile.source);
       if (!entry) continue;
       const bindGroup = this.getOrCreateBindGroup(entry);
@@ -449,12 +509,13 @@ export class PageRenderer {
     }
 
     const encoder = this.device.createCommandEncoder();
+    const target = this.context.getCurrentTexture();
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: this.context.getCurrentTexture().createView(),
+          view: retained?.view ?? target.createView(),
           clearValue: this.transparentBackground ? [0, 0, 0, 0] : [1, 1, 1, 1],
-          loadOp: 'clear',
+          loadOp: append ? 'load' : 'clear',
           storeOp: 'store'
         }
       ]
@@ -483,7 +544,34 @@ export class PageRenderer {
     }
 
     pass.end();
+    if (retained) {
+      encoder.copyTextureToTexture({ texture: retained.texture }, { texture: target }, [frame.width, frame.height]);
+    }
     this.device.queue.submit([encoder.finish()]);
+    if (retained) for (const tile of tiles) retained.sources.add(tile.source);
+  }
+
+  private getRetainedFrame(width: number, height: number) {
+    const previous = this.retainedFrame;
+    if (previous?.width === width && previous.height === height) return previous;
+    this.releaseRetainedFrame();
+    const texture = this.device.createTexture({
+      size: [width, height],
+      format: this.format,
+      usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC,
+    });
+    try {
+      const view = texture.createView();
+      return this.retainedFrame = { texture, view, width, height, sources: new Set() };
+    } catch (error) {
+      texture.destroy();
+      throw error;
+    }
+  }
+
+  private releaseRetainedFrame() {
+    this.retainedFrame?.texture.destroy();
+    this.retainedFrame = undefined;
   }
 
   private getOrCreateTexture(source: PdfImageSource): GpuTextureEntry | null {
@@ -586,14 +674,14 @@ export class PageRenderer {
     const composed = this.getFrameCanvas(frame.width, frame.height);
     if (!composed) return;
 
-    composed.width = Math.max(1, frame.width);
-    composed.height = Math.max(1, frame.height);
-    if (this.frameContext && !this.transparentBackground) {
-      this.frameContext.fillStyle = '#fff';
-      this.frameContext.fillRect(0, 0, frame.width, frame.height);
-    }
-
     const ctx = this.frameContext;
+    if (ctx) {
+      if (this.transparentBackground) ctx.clearRect(0, 0, frame.width, frame.height);
+      else {
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, frame.width, frame.height);
+      }
+    }
     const filledPaper = this.transparentBackground ? new Set<Rect>() : null;
     if (ctx) for (const tile of frame.tiles) {
       const rotation = tile.rotation;
@@ -618,9 +706,9 @@ export class PageRenderer {
 
     const context2d = canvas.getContext('2d');
     if (!context2d) throw new Error('2d context unavailable');
-    canvas.width = composed.width;
-    canvas.height = composed.height;
-    context2d.clearRect(0, 0, composed.width, composed.height);
+    if (canvas.width !== composed.width) canvas.width = composed.width;
+    if (canvas.height !== composed.height) canvas.height = composed.height;
+    context2d.globalCompositeOperation = 'copy';
     context2d.drawImage(composed, 0, 0, composed.width, composed.height);
     if (this._backend !== 'error' && this._backend !== 'webgpu') {
       this._backend = 'unsupported';

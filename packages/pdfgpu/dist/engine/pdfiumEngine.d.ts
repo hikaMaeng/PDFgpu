@@ -1,6 +1,6 @@
 import type { PdfDocumentSource, PdfDocumentEngine, PdfTileRenderRequest, PdfLoadProgressListener } from '../types.js';
 import { type WorkerLike } from './workerPoolEngine.js';
-export declare function sourceToBytes(source: PdfDocumentSource, onProgress?: PdfLoadProgressListener): Promise<Uint8Array>;
+export declare function sourceToBytes(source: PdfDocumentSource, onProgress?: PdfLoadProgressListener, signal?: AbortSignal): Promise<Uint8Array>;
 export interface PdfDocumentEngineCreateOptions {
     /**
      * Number of rasterization workers. Each worker is a dedicated Web Worker

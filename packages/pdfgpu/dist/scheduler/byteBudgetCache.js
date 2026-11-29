@@ -10,6 +10,7 @@ function closeBitmap(source) {
 export class RasterCache {
     constructor(options = {}) {
         this.entriesMap = new Map();
+        this.byPage = new Map();
         this.bytesUsed = 0;
         this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
         this.onRelease = options.onRelease;
@@ -79,6 +80,12 @@ export class RasterCache {
             this.entriesMap.delete(entry.key);
         }
         this.entriesMap.set(entry.key, normalized);
+        if (existing && existing.pageIndex !== entry.pageIndex)
+            this.removePageEntry(existing);
+        let page = this.byPage.get(entry.pageIndex);
+        if (!page)
+            this.byPage.set(entry.pageIndex, page = new Map());
+        page.set(entry.key, normalized);
         this.bytesUsed += bytes;
         this.evict(protectedKeys);
     }
@@ -87,8 +94,20 @@ export class RasterCache {
         if (!entry)
             return;
         this.entriesMap.delete(key);
+        this.removePageEntry(entry);
         this.bytesUsed -= entry.bytes;
         this.releaseSource(entry.source);
+    }
+    removePageEntry(entry) {
+        const page = this.byPage.get(entry.pageIndex);
+        if (!page)
+            return;
+        page.delete(entry.key);
+        if (!page.size)
+            this.byPage.delete(entry.pageIndex);
+    }
+    pageEntries(pageIndex) {
+        return this.byPage.get(pageIndex)?.values() ?? [];
     }
     keys() {
         return [...this.entriesMap.keys()];
@@ -114,28 +133,21 @@ export class RasterCache {
     clear() {
         const sources = [...this.entriesMap.values()].map((entry) => entry.source);
         this.entriesMap.clear();
+        this.byPage.clear();
         this.bytesUsed = 0;
         for (const source of sources) {
             this.releaseSource(source);
         }
     }
     evict(keepKeys) {
-        while (this.bytesUsed > this.maxBytes && this.entriesMap.size > 0) {
-            const oldest = this.entriesMap.keys().next().value;
-            if (!oldest)
+        if (this.bytesUsed <= this.maxBytes)
+            return;
+        for (const key of this.entriesMap.keys()) {
+            if (keepKeys.has(key))
+                continue;
+            this.delete(key);
+            if (this.bytesUsed <= this.maxBytes)
                 return;
-            if (keepKeys.has(oldest)) {
-                const movable = [...this.entriesMap.keys()].find((key) => !keepKeys.has(key));
-                if (!movable)
-                    return;
-                const moved = this.entriesMap.get(movable);
-                if (!moved)
-                    return;
-                this.delete(movable);
-            }
-            else {
-                this.delete(oldest);
-            }
         }
     }
 }

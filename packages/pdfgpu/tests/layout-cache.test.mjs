@@ -28,6 +28,20 @@ function makeBitmapEntry(key, width, height, source) {
 }
 
 describe('layout calculations', () => {
+  it('finds a tall page paired with a short page well above the next row', () => {
+    const map = new Map([4000, 100, 700, 700].map((baseHeight, index) => [index, { baseWidth: 450, baseHeight }]));
+    const { pagePositions } = buildLayout(4, map, 1, 16, { viewMode: 'spread', spreadPairing: 'paired', viewportWidth: 1200 });
+    const window = resolveViewportWindow(pagePositions, 600, 1800, 2);
+    assert.deepEqual(visiblePageIndices(pagePositions, window, 1800, 600), [0]);
+  });
+
+  it('keeps only horizontally visible pages when the caller provides a viewport rectangle', () => {
+    const map = new Map([0, 1].map((index) => [index, { baseWidth: 600, baseHeight: 700 }]));
+    const { pagePositions } = buildLayout(2, map, 1, 16, { viewMode: 'spread', spreadPairing: 'paired', viewportWidth: 600 });
+    const window = resolveViewportWindow(pagePositions, 600, 0, 2);
+    assert.deepEqual(visiblePageIndices(pagePositions, window, 0, 600, 0, 600), [0]);
+    assert.deepEqual(visiblePageIndices(pagePositions, window, 0, 600, 620, 600), [1]);
+  });
   it('computes fallback layout for unknown page sizes', () => {
     const layout = buildLayout(3, new Map(), 1, 16);
     assert.equal(layout.pagePositions.length, 3);
@@ -73,6 +87,21 @@ describe('layout calculations', () => {
 });
 
 describe('texture cache', () => {
+  it('updates the per-page index when keys are replaced, evicted, and cleared', () => {
+    const cache = new RasterCache({ maxBytes: 8 });
+    const source = createBitmap();
+    cache.set(makeBitmapEntry('p0', 1, 1, source));
+    cache.set(makeBitmapEntry('p1', 1, 1, source));
+    assert.deepEqual([...cache.pageEntries(0)].map(({ key }) => key), ['p0']);
+    cache.set({ ...makeBitmapEntry('p0', 1, 1, source), pageIndex: 2 });
+    assert.deepEqual([...cache.pageEntries(0)], []);
+    assert.deepEqual([...cache.pageEntries(2)].map(({ key }) => key), ['p0']);
+    cache.set(makeBitmapEntry('p3', 1, 1, source));
+    assert.deepEqual([...cache.pageEntries(1)], []);
+    cache.clear();
+    assert.deepEqual([...cache.pageEntries(2)], []);
+    assert.deepEqual([...cache.pageEntries(3)], []);
+  });
   it('keeps byte budget and evicts oldest entry', () => {
     const cache = new RasterCache({ maxBytes: 12_000 }); // 3x2x2000 approx
     const entryA = { 

@@ -17,7 +17,7 @@ interface Host {
     has(task: RasterTask): boolean;
     canPrefetch(pageIndex: number, anchor: number, bytes?: number): boolean;
     cache(task: RasterTask, raster: PdfRasterResult, prefetchAnchor?: number): boolean;
-    changed(pageIndex: number): void;
+    changed(task: RasterTask, accepted: boolean): void;
     failed(error: unknown): void;
     prefetchRadius: number;
     abortStale?: boolean;
@@ -39,7 +39,7 @@ export declare class ProgressiveRasterScheduler {
     private anchor?;
     private cursors;
     private nextDirection;
-    private tiles?;
+    private tilePlan?;
     private detailSlot?;
     private cancelWake?;
     private pumping;
@@ -56,8 +56,9 @@ export declare class ProgressiveRasterScheduler {
     pump: () => void;
     private available;
     private needs;
+    private isRunning;
     private advanceDetail;
-    private detailTiles;
+    private detailPlan;
     private advancePrefetch;
     private cancelObsoleteRemoteWork;
     private start;

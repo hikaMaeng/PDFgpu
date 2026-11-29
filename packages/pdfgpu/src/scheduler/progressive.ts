@@ -26,7 +26,7 @@ interface Host {
   has(task: RasterTask): boolean;
   canPrefetch(pageIndex: number, anchor: number, bytes?: number): boolean;
   cache(task: RasterTask, raster: PdfRasterResult, prefetchAnchor?: number): boolean;
-  changed(pageIndex: number): void;
+  changed(task: RasterTask, accepted: boolean): void;
   failed(error: unknown): void;
   prefetchRadius: number;
   abortStale?: boolean;
@@ -62,7 +62,7 @@ export class ProgressiveRasterScheduler {
   private anchor?: number;
   private cursors = { 1: 0, '-1': 0 };
   private nextDirection: Direction = 1;
-  private tiles?: DetailTask[];
+  private tilePlan?: { pendingByPage: Map<number, Set<DetailTask>>; keys: Set<string> };
   private detailSlot?: number;
   private cancelWake?: () => void;
   private pumping = false;
@@ -75,7 +75,7 @@ export class ProgressiveRasterScheduler {
 
   invalidate(moved = false): void {
     this.view = undefined;
-    this.tiles = undefined;
+    this.tilePlan = undefined;
     this.detailSlot = undefined;
     this.failedDetails.clear();
     this.detailAfter = this.time.now() + DETAIL_DELAY;
@@ -116,7 +116,7 @@ export class ProgressiveRasterScheduler {
   }
 
   invalidateDetailTiles(): void {
-    this.tiles = undefined;
+    this.tilePlan = undefined;
   }
 
   pump = (): void => {
@@ -128,7 +128,8 @@ export class ProgressiveRasterScheduler {
       const low = slots.filter(({ role }) => role !== 'detail');
       for (const slot of low) {
         if (!this.available(slot)) continue;
-        const task = view.visiblePages.map(previewTask).find((candidate) => this.needs(candidate));
+        const page = view.visiblePages.find((pageIndex) => this.needs(previewTask(pageIndex)));
+        const task = page === undefined ? undefined : previewTask(page);
         if (!task) break;
         this.start(slot, task);
       }
@@ -153,20 +154,49 @@ export class ProgressiveRasterScheduler {
   private needs(task: RasterTask): boolean {
     if (this.host.has(task)) return false;
     const failed = task.kind === 'preview' ? this.previewFailed(task.pageIndex) : this.failedDetails.has(task.key);
-    return !failed && ![...this.running.values()].some((work) => work.document === this.document && work.task.key === task.key);
+    return !failed && !this.isRunning(task.key);
+  }
+
+  private isRunning(key: string): boolean {
+    for (const work of this.running.values()) {
+      if (work.document === this.document && work.task.key === key) return true;
+    }
+    return false;
   }
 
   private advanceDetail(view: Viewport, slots: ViewerRasterSlot[]): void {
     const assigned = slots.find(({ id }) => id === this.detailSlot);
     const slot = assigned ?? slots.find((candidate) => this.available(candidate));
     if (!slot || !this.available(slot)) return;
-    const task = this.detailTiles(view).find((tile) => this.needs(tile)
-      && (this.previewFailed(tile.pageIndex) || this.host.has(previewTask(tile.pageIndex))));
-    if (task && this.start(slot, task)) this.detailSlot = slot.id;
+    const { pendingByPage } = this.detailPlan(view);
+    for (const [pageIndex, pending] of pendingByPage) {
+      if (!this.previewFailed(pageIndex) && !this.host.has(previewTask(pageIndex))) continue;
+      for (const tile of pending) {
+        if (this.host.has(tile) || this.failedDetails.has(tile.key)) {
+          pending.delete(tile);
+          continue;
+        }
+        if (this.isRunning(tile.key)) continue;
+        if (this.start(slot, tile)) this.detailSlot = slot.id;
+        return;
+      }
+      if (!pending.size) pendingByPage.delete(pageIndex);
+    }
   }
 
-  private detailTiles(view: Viewport): DetailTask[] {
-    return this.tiles ??= view.detailTiles();
+  private detailPlan(view: Viewport) {
+    if (!this.tilePlan) {
+      const pendingByPage = new Map<number, Set<DetailTask>>();
+      const keys = new Set<string>();
+      for (const tile of view.detailTiles()) {
+        let pending = pendingByPage.get(tile.pageIndex);
+        if (!pending) pendingByPage.set(tile.pageIndex, pending = new Set());
+        pending.add(tile);
+        keys.add(tile.key);
+      }
+      this.tilePlan = { pendingByPage, keys };
+    }
+    return this.tilePlan;
   }
 
   private advancePrefetch(view: Viewport, slots: ViewerRasterSlot[]): void {
@@ -202,7 +232,7 @@ export class ProgressiveRasterScheduler {
       if (work.document !== this.document || !work.controller) continue;
       const { task } = work;
       const wanted = task.kind === 'preview' ? view.visiblePages.includes(task.pageIndex)
-        : this.detailTiles(view).some(({ key }) => key === task.key);
+        : this.detailPlan(view).keys.has(task.key);
       if (!wanted) work.controller.abort();
     }
   }
@@ -218,9 +248,11 @@ export class ProgressiveRasterScheduler {
     }
     if (!result) return false;
     this.running.set(slot.id, { document, task, controller });
+    let accepted = false;
     void result.then((raster) => {
       if (document === this.document && !controller?.signal.aborted && !this.host.has(task)) {
-        if (this.accept(task, raster)) return;
+        accepted = this.accept(task, raster);
+        if (accepted) return;
       }
       if (typeof ImageBitmap !== 'undefined' && raster.source instanceof ImageBitmap) raster.source.close();
     }, (error: unknown) => {
@@ -229,11 +261,11 @@ export class ProgressiveRasterScheduler {
       // the same key on another live slot.
       if (!this.host.slots().some(({ id }) => id === slot.id)) return;
       if (task.kind === 'preview') this.failedPreviews.add(task.pageIndex);
-      else if (this.view && this.detailTiles(this.view).some(({ key }) => key === task.key)) this.failedDetails.add(task.key);
+      else if (this.view && this.detailPlan(this.view).keys.has(task.key)) this.failedDetails.add(task.key);
       this.host.failed(error);
     }).finally(() => {
       this.running.delete(slot.id);
-      if (document === this.document) this.host.changed(task.pageIndex);
+      if (document === this.document) this.host.changed(task, accepted);
       this.pump();
     });
     return true;
@@ -242,7 +274,7 @@ export class ProgressiveRasterScheduler {
   private accept(task: RasterTask, raster: PdfRasterResult): boolean {
     const view = this.view;
     if (task.kind === 'detail') {
-      if (!view || !this.detailTiles(view).some(({ key }) => key === task.key)) return false;
+      if (!view || !this.detailPlan(view).keys.has(task.key)) return false;
       if (this.host.cache(task, raster)) return true;
       this.failedDetails.add(task.key);
       return false;

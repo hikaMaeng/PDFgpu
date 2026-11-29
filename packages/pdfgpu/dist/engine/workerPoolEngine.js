@@ -67,7 +67,12 @@ export class WorkerPoolPdfEngine {
             throw new Error('engine is disposed');
         const token = ++this.generation;
         this.manifest = null;
-        const bytes = await this.options.loadBytes(source, onProgress);
+        this.download?.abort();
+        const download = this.download = new AbortController();
+        const bytes = await this.options.loadBytes(source, onProgress, download.signal).finally(() => {
+            if (this.download === download)
+                this.download = undefined;
+        });
         if (token !== this.generation)
             throw abortError();
         const live = this.liveSlots();
@@ -148,11 +153,17 @@ export class WorkerPoolPdfEngine {
         this.assertPage(request.pageIndex);
         return this.render(this.tileRequest(request), request.signal);
     }
+    async renderRegion(request) {
+        this.assertPage(request.pageIndex);
+        return this.render({ ...this.tileRequest(request), dpi: request.dpi }, request.signal);
+    }
     async dispose() {
         if (this.disposed)
             return;
         this.disposed = true;
         this.generation += 1;
+        this.download?.abort();
+        this.download = undefined;
         this.manifest = null;
         this.terminateAll();
         this.slotListeners.clear();

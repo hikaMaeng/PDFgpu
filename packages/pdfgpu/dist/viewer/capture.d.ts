@@ -1,3 +1,5 @@
+import type { PdfGpuAbsoluteRect, PdfTileRenderRequest } from '../types.js';
+export declare function captureTile(pageIndex: number, dpi: number, rect: PdfGpuAbsoluteRect, pageWidthPts: number, pageHeightPts: number, signal?: AbortSignal): PdfTileRenderRequest;
 /**
  * Source rectangle, in the raster's own pixels, for a capture region given in
  * PDF points.
