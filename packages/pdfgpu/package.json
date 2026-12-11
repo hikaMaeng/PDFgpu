@@ -1,6 +1,6 @@
 {
   "name": "@pdfgpu/core",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "description": "Provider-independent WebGPU PDF viewer core",
   "type": "module",
   "files": [

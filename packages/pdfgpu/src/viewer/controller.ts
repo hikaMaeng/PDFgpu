@@ -20,6 +20,7 @@ import {
   type PdfGpuSpreadPairing,
   type PdfGpuViewMode,
   type PdfGpuViewerController,
+  type PdfGpuPresentedFrame,
   type PdfGpuCaptureController,
   type PdfGpuCaptureResult,
   type PdfGpuOverlayItem,
@@ -86,6 +87,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private readonly unsubscribeSlots?: () => void;
   private readonly listeners = new Set<(state: PdfGpuViewerState) => void>();
   private readonly viewportListeners = new Set<() => void>();
+  private readonly frameListeners = new Set<(frame: PdfGpuPresentedFrame) => void>();
+  private frameId = 0;
   private readonly pendingRasterPages = new Map<number, RasterTask['kind']>();
   private readonly pageShells = new Map<number, HTMLElement>();
   private readonly pageSkews = new Map<number, number>();
@@ -269,8 +272,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.notify();
   }
 
-  load(source: PdfDocumentSource): Promise<void> {
-    return this.loadInternal(source);
+  load(source: PdfDocumentSource, options?: { initialPage?: number }): Promise<void> {
+    return this.loadInternal(source, options?.initialPage);
   }
 
   setZoom(value: number): void {
@@ -535,11 +538,17 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     return () => { this.viewportListeners.delete(listener); };
   }
 
+  subscribePresentedFrame(listener: (frame: PdfGpuPresentedFrame) => void): () => void {
+    this.frameListeners.add(listener);
+    return () => { this.frameListeners.delete(listener); };
+  }
+
   dispose(): void {
     // Idempotent: the controller owns the provider and disposes it below, so
     // a second call must not dispose the provider (or the GPU device) again.
     if (this.disposed) return;
     this.disposed = true;
+    this.frameListeners.clear();
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -601,7 +610,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.content.remove();
   }
 
-  private async loadInternal(source: PdfDocumentSource): Promise<void> {
+  private async loadInternal(source: PdfDocumentSource, initialPage?: number): Promise<void> {
     this.assertAlive();
     const token = ++this.loadGeneration;
     this.scheduler.reset();
@@ -662,8 +671,11 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       this.activePageIndex = manifest.pageCount > 0 ? 0 : undefined;
       this.state.activePage = this.activePageIndex !== undefined ? this.activePageIndex + 1 : undefined;
       this.state.loading = false;
-      this.notify();
-      this.scheduleUpdate();
+      if (initialPage !== undefined && manifest.pageCount > 0) this.scrollToPage(initialPage - 1);
+      else {
+        this.notify();
+        this.scheduleUpdate();
+      }
     } catch (error) {
       if (this.disposed || token !== this.loadGeneration) return;
       if (error instanceof DOMException && error.name === 'AbortError') {
@@ -930,6 +942,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     }
 
     const tiles = [];
+    const paintedPageIndices: number[] | undefined = !appendDetail && this.frameListeners.size ? [] : undefined;
     const sourceScale = detailSourceScale(this.currentBucketDpi, this.baseScale);
     let frameHasDetail = false;
 
@@ -943,6 +956,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       const preview = this.previewCache.get(previewTask(pageIndex).key);
 
       if (preview) {
+        paintedPageIndices?.push(pageIndex);
         tiles.push({
           source: preview.source,
           left: rotation ? pageLeft : Math.round(pageLeft),
@@ -1002,6 +1016,11 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       appendDetail,
     });
     this.state.backend = this.renderer.state;
+    const activePage = this.state.activePage;
+    if (this.state.backend === 'webgpu' && activePage !== undefined && paintedPageIndices?.length) {
+      const frame = { frameId: ++this.frameId, activePage, paintedPageIndices };
+      this.frameListeners.forEach(listener => listener(frame));
+    }
   }
 
   private pageHasPreview(pageIndex: number): boolean {

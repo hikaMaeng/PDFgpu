@@ -165,8 +165,18 @@ export interface PdfGpuViewerState {
   activePage?: number;
 }
 
+export interface PdfGpuPresentedFrame {
+  /** Monotonic for this controller, across document loads. */
+  frameId: number;
+  /** One-based lead page of the current view. */
+  activePage: number;
+  /** Zero-based pages with a preview raster in the submitted WebGPU frame. */
+  paintedPageIndices: readonly number[];
+}
+
 export interface PdfGpuViewerController extends PdfGpuCaptureController {
-  load(source: PdfDocumentSource): Promise<void>;
+  load(source: PdfDocumentSource, options?: { initialPage?: number }): Promise<void>;
+  subscribePresentedFrame(listener: (frame: PdfGpuPresentedFrame) => void): () => void;
   setZoom(value: number): void;
   zoomIn(): void;
   zoomOut(): void;

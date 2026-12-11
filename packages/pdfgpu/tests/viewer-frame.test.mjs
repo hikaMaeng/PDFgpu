@@ -132,3 +132,43 @@ test('merges raster completions and resize callbacks into a single composite per
     env.restore();
   }
 });
+
+test('opens the requested page and reports a frame only after its preview was submitted', async () => {
+  const env = mockViewport();
+  const previewRequests = [];
+  let finishPreview;
+  const provider = {
+    kind: 'webapi',
+    async open() {
+      return { pageCount: 3, pages: [0, 1, 2].map(index => ({ index, widthPts: 600, heightPts: 800, rotation: 0 })) };
+    },
+    renderPreview({ pageIndex, dpi }) {
+      previewRequests.push(pageIndex);
+      return new Promise(resolve => {
+        if (pageIndex === 2) finishPreview = () => resolve({ source: {}, width: 800, height: 1067, dpi, pageIndex, kind: 'preview' });
+      });
+    },
+    renderTile: () => new Promise(() => {}),
+    dispose() {},
+  };
+  const frames = [];
+  let controller;
+  try {
+    controller = await createPdfGpuViewer({ container: env.viewport, provider, scrollMode: 'page' });
+    controller.subscribePresentedFrame(frame => frames.push(frame));
+    await controller.load('fixture.pdf', { initialPage: 3 });
+    assert.equal(controller.getState().activePage, 3);
+    env.frame();
+    assert.equal(previewRequests[0], 2);
+    assert.equal(frames.length, 0);
+    assert.ok(finishPreview);
+    finishPreview();
+    await new Promise(setImmediate);
+    env.frame();
+    assert.equal(frames.at(-1).activePage, 3);
+    assert.deepEqual(frames.at(-1).paintedPageIndices, [2]);
+  } finally {
+    controller?.dispose();
+    env.restore();
+  }
+});

@@ -40,6 +40,8 @@ class PdfGpuViewerControllerImpl {
     constructor(options) {
         this.listeners = new Set();
         this.viewportListeners = new Set();
+        this.frameListeners = new Set();
+        this.frameId = 0;
         this.pendingRasterPages = new Map();
         this.pageShells = new Map();
         this.pageSkews = new Map();
@@ -259,8 +261,8 @@ class PdfGpuViewerControllerImpl {
         this.state.renderQuality = 'idle';
         this.notify();
     }
-    load(source) {
-        return this.loadInternal(source);
+    load(source, options) {
+        return this.loadInternal(source, options?.initialPage);
     }
     setZoom(value) {
         this.assertAlive();
@@ -505,12 +507,17 @@ class PdfGpuViewerControllerImpl {
         listener();
         return () => { this.viewportListeners.delete(listener); };
     }
+    subscribePresentedFrame(listener) {
+        this.frameListeners.add(listener);
+        return () => { this.frameListeners.delete(listener); };
+    }
     dispose() {
         // Idempotent: the controller owns the provider and disposes it below, so
         // a second call must not dispose the provider (or the GPU device) again.
         if (this.disposed)
             return;
         this.disposed = true;
+        this.frameListeners.clear();
         if (this.rafId !== null) {
             cancelAnimationFrame(this.rafId);
             this.rafId = null;
@@ -570,7 +577,7 @@ class PdfGpuViewerControllerImpl {
         this.canvas.remove();
         this.content.remove();
     }
-    async loadInternal(source) {
+    async loadInternal(source, initialPage) {
         this.assertAlive();
         const token = ++this.loadGeneration;
         this.scheduler.reset();
@@ -631,8 +638,12 @@ class PdfGpuViewerControllerImpl {
             this.activePageIndex = manifest.pageCount > 0 ? 0 : undefined;
             this.state.activePage = this.activePageIndex !== undefined ? this.activePageIndex + 1 : undefined;
             this.state.loading = false;
-            this.notify();
-            this.scheduleUpdate();
+            if (initialPage !== undefined && manifest.pageCount > 0)
+                this.scrollToPage(initialPage - 1);
+            else {
+                this.notify();
+                this.scheduleUpdate();
+            }
         }
         catch (error) {
             if (this.disposed || token !== this.loadGeneration)
@@ -891,6 +902,7 @@ class PdfGpuViewerControllerImpl {
             this.canvas.style.transform = 'none';
         }
         const tiles = [];
+        const paintedPageIndices = !appendDetail && this.frameListeners.size ? [] : undefined;
         const sourceScale = detailSourceScale(this.currentBucketDpi, this.baseScale);
         let frameHasDetail = false;
         for (const pageIndex of visiblePages) {
@@ -902,6 +914,7 @@ class PdfGpuViewerControllerImpl {
             const rotation = skew ? pageRotation({ ...page, left: pageLeft }, viewportTop, skew) : undefined;
             const preview = this.previewCache.get(previewTask(pageIndex).key);
             if (preview) {
+                paintedPageIndices?.push(pageIndex);
                 tiles.push({
                     source: preview.source,
                     left: rotation ? pageLeft : Math.round(pageLeft),
@@ -959,6 +972,11 @@ class PdfGpuViewerControllerImpl {
             appendDetail,
         });
         this.state.backend = this.renderer.state;
+        const activePage = this.state.activePage;
+        if (this.state.backend === 'webgpu' && activePage !== undefined && paintedPageIndices?.length) {
+            const frame = { frameId: ++this.frameId, activePage, paintedPageIndices };
+            this.frameListeners.forEach(listener => listener(frame));
+        }
     }
     pageHasPreview(pageIndex) {
         return this.previewCache.has(previewTask(pageIndex).key);
