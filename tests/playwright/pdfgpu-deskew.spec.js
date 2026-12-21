@@ -118,6 +118,14 @@ for (const backend of ['webgpu', 'unsupported']) test(`corrects opposite scan an
   });
   const viewer = page.getByRole('region', { name: 'PDF viewer' });
   const canvas = viewer.locator('canvas');
+  const backing = await canvas.evaluate((element) => ({
+    width: element.width,
+    height: element.height,
+    styleWidth: element.style.width,
+    styleHeight: element.style.height,
+  }));
+  expect(backing.width).toBe(Math.round(parseFloat(backing.styleWidth) * 2));
+  expect(backing.height).toBe(Math.round(parseFloat(backing.styleHeight) * 2));
   const shell = (index) => viewer.getByTestId('pdfgpu-page-shell').and(viewer.locator(`[data-page-index="${index}"]`));
   await expect(shell(0)).toHaveAttribute('data-render-state', 'preview');
   expect(await page.evaluate(() => window.deskewTest.viewer.getState().backend)).toBe(backend);

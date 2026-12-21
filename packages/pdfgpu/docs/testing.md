@@ -17,6 +17,9 @@
 - 프레임이 쌓여도 `createBuffer`/`createBindGroup`/`createView` 호출이 늘지 않고,
   타일마다 공유 정점 버퍼의 제 몫(`firstVertex`)에 올바른 clip 좌표가 쓰이는지 확인
   (`tests/gpu-frame-allocations.test.mjs`, 호출을 세는 가짜 WebGPU device)
+- 캔버스 backing store가 `devicePixelRatio`를 따르고, 보관 텍스처·복사 크기·스크리사각형과
+  Canvas 2D 폴백이 같은 비율로 변환되는지 확인 (`tests/hidpi-canvas.test.mjs`,
+  `tests/viewer-frame.test.mjs`)
 - 캡처가 요청 dpi가 아니라 반환 raster의 실제 해상도로 원본 영역을 자르고, 원격
   preview 요청에 dpi가 실리는지 확인 (`tests/capture-source-rect.test.mjs`)
 - PDFium `FPDF_REVERSE_BYTE_ORDER` 출력(R,G,B,x)이 그대로 R,G,B,255가 되는지 확인

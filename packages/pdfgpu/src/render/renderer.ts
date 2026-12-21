@@ -43,8 +43,16 @@ export type RenderedTile = {
 };
 
 export type Frame = {
+  /** Viewport size in CSS/layout pixels; tile coordinates use the same space. */
   width: number;
   height: number;
+  /**
+   * Device pixels per CSS pixel for the target canvas backing store.
+   * Frame/tile geometry stays in CSS pixels; the renderer scales the backing
+   * attachment, retained texture, scissor rects and 2D fallback by this ratio.
+   * Defaults to 1 when omitted.
+   */
+  pixelRatio?: number;
   tiles: RenderedTile[];
   colorAdjustments?: PdfGpuColorAdjustmentState;
   /** Only visible detail tiles changed and the previously composited pixels still match. */
@@ -88,6 +96,17 @@ function imageSize(source: PdfImageSource): { width: number; height: number } {
     };
   }
   return { width: 1, height: 1 };
+}
+
+function framePixelSize(frame: Frame) {
+  const ratio = frame.pixelRatio && Number.isFinite(frame.pixelRatio) && frame.pixelRatio > 0
+    ? frame.pixelRatio
+    : 1;
+  return {
+    ratio,
+    width: Math.max(1, Math.round(frame.width * ratio)),
+    height: Math.max(1, Math.round(frame.height * ratio)),
+  };
 }
 
 function vertexData(tile: Rect & { rotation?: PageRotation }, frameWidth: number, frameHeight: number, paper = false): Float32Array {
@@ -300,7 +319,8 @@ export class PageRenderer {
 
     if (this._backend === 'webgpu' && this.device && this.context && this.pipeline && this.sampler) {
       try {
-        if (frame.appendDetail && !this.retainFailed && frame.width * frame.height <= MAX_RETAINED_FRAME_PIXELS
+        const pixel = framePixelSize(frame);
+        if (frame.appendDetail && !this.retainFailed && pixel.width * pixel.height <= MAX_RETAINED_FRAME_PIXELS
           && frame.tiles.every((tile) => !tile.rotation)) {
           try {
             this.renderWebGpu(frame, true);
@@ -311,7 +331,7 @@ export class PageRenderer {
             console.warn('[pdfgpu] retained frame unavailable; using direct composition', error);
           }
         }
-        if (this.retainedFrame?.width !== frame.width || this.retainedFrame.height !== frame.height) this.releaseRetainedFrame();
+        if (this.retainedFrame?.width !== pixel.width || this.retainedFrame.height !== pixel.height) this.releaseRetainedFrame();
         else this.retainedFrame.sources.clear();
         this.renderWebGpu(frame);
         return;
@@ -450,7 +470,8 @@ export class PageRenderer {
 
   private renderWebGpu(frame: Frame, retain = false) {
     if (!this.device || !this.context || !this.pipeline || !this.sampler || !this.colorUniformBuffer || !this.colorBindGroup) return;
-    const retained = retain ? this.getRetainedFrame(frame.width, frame.height) : undefined;
+    const pixel = framePixelSize(frame);
+    const retained = retain ? this.getRetainedFrame(pixel.width, pixel.height) : undefined;
     const sources = retained?.sources;
     const append = !!sources?.size;
     const tiles = append
@@ -530,10 +551,10 @@ export class PageRenderer {
       for (const item of drawable) {
         if (item.clip !== clip) {
           clip = item.clip;
-          const left = clip ? Math.max(0, Math.round(clip.left)) : 0;
-          const top = clip ? Math.max(0, Math.round(clip.top)) : 0;
-          const right = clip ? Math.min(frame.width, Math.round(clip.left + clip.width)) : frame.width;
-          const bottom = clip ? Math.min(frame.height, Math.round(clip.top + clip.height)) : frame.height;
+          const left = clip ? Math.max(0, Math.round(clip.left * pixel.ratio)) : 0;
+          const top = clip ? Math.max(0, Math.round(clip.top * pixel.ratio)) : 0;
+          const right = clip ? Math.min(pixel.width, Math.round((clip.left + clip.width) * pixel.ratio)) : pixel.width;
+          const bottom = clip ? Math.min(pixel.height, Math.round((clip.top + clip.height) * pixel.ratio)) : pixel.height;
           outside = left >= right || top >= bottom;
           if (!outside) pass.setScissorRect(left, top, right - left, bottom - top);
         }
@@ -545,7 +566,7 @@ export class PageRenderer {
 
     pass.end();
     if (retained) {
-      encoder.copyTextureToTexture({ texture: retained.texture }, { texture: target }, [frame.width, frame.height]);
+      encoder.copyTextureToTexture({ texture: retained.texture }, { texture: target }, [pixel.width, pixel.height]);
     }
     this.device.queue.submit([encoder.finish()]);
     if (retained) for (const tile of tiles) retained.sources.add(tile.source);
@@ -671,16 +692,20 @@ export class PageRenderer {
   }
 
   private render2d(canvas: HTMLCanvasElement, frame: Frame): void {
-    const composed = this.getFrameCanvas(frame.width, frame.height);
+    const pixel = framePixelSize(frame);
+    const composed = this.getFrameCanvas(pixel.width, pixel.height);
     if (!composed) return;
 
     const ctx = this.frameContext;
     if (ctx) {
-      if (this.transparentBackground) ctx.clearRect(0, 0, frame.width, frame.height);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      if (this.transparentBackground) ctx.clearRect(0, 0, pixel.width, pixel.height);
       else {
         ctx.fillStyle = '#fff';
-        ctx.fillRect(0, 0, frame.width, frame.height);
+        ctx.fillRect(0, 0, pixel.width, pixel.height);
       }
+      // Tiles stay in CSS/layout coordinates; the backing canvas is device pixels.
+      ctx.setTransform(pixel.ratio, 0, 0, pixel.ratio, 0, 0);
     }
     const filledPaper = this.transparentBackground ? new Set<Rect>() : null;
     if (ctx) for (const tile of frame.tiles) {
@@ -706,10 +731,10 @@ export class PageRenderer {
 
     const context2d = canvas.getContext('2d');
     if (!context2d) throw new Error('2d context unavailable');
-    if (canvas.width !== composed.width) canvas.width = composed.width;
-    if (canvas.height !== composed.height) canvas.height = composed.height;
+    if (canvas.width !== pixel.width) canvas.width = pixel.width;
+    if (canvas.height !== pixel.height) canvas.height = pixel.height;
     context2d.globalCompositeOperation = 'copy';
-    context2d.drawImage(composed, 0, 0, composed.width, composed.height);
+    context2d.drawImage(composed, 0, 0);
     if (this._backend !== 'error' && this._backend !== 'webgpu') {
       this._backend = 'unsupported';
     }

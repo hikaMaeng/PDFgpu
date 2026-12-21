@@ -31,6 +31,21 @@ detail 타일은 **공급자의 native raster 좌표**로 요청하고, 합성�
 preview로 남습니다. zoom 0.5 / 1 / 2 회귀 테스트가
 `tests/detail-tile-coverage.test.mjs`에 있습니다.
 
+## 캔버스 해상도와 좌표계
+
+- 레이아웃, 페이지 shell, 타일 좌표, 스크롤, 캡처 입력은 모두 **CSS 픽셀** 기준입니다.
+- 합성 캔버스의 backing store(`canvas.width`/`height`)는 `devicePixelRatio`를 곱한
+  **기기 픽셀**로 잡습니다(`options.pixelRatio`로 명시 가능). CSS 스타일 크기는 기존처럼
+  viewport CSS 크기를 유지합니다. Retina/HiDPI에서 1x 캔버스를 브라우저가 확대하지 않게
+  해 프리뷰와 detail 타일의 해상도를 그대로 표시하기 위해서입니다.
+- WebGPU 경로는 정점 좌표를 CSS 픽셀 기준으로 clip space에 투영하고, 렌더 패스·보관
+  텍스처·복사 크기·스크리사각형은 backing 기기 픽셀로 맞춥니다. 상세 타일만 이어 그리는
+  보관 프레임의 한도(`MAX_RETAINED_FRAME_PIXELS`)도 backing 픽셀 기준으로 검사합니다.
+- Canvas 2D 폴백은 합성 캔버스도 backing 기기 픽셀로 만들고 컨텍스트 transform으로
+  CSS 좌표 타일을 그립니다. 출력 캔버스에도 같은 크기를 적용합니다.
+- 창 크기 이벤트에서 `devicePixelRatio` 변화도 감지합니다. CSS 뷰포트 크기가 그대로여도
+  디스플레이 이동이나 브라우저 확대 변경이 다음 프레임에서 캔버스와 프레임을 다시 그립니다.
+
 ## 캐시
 
 - 키는 `kind/pageIndex/dpiBucket/tileX/tileY`

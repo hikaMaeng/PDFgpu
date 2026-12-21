@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createPdfGpuViewer } from '../dist/index.js';
 
-function mockViewport() {
+function mockViewport(options = {}) {
   const original = new Map();
   const override = (name, value) => {
     original.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -10,6 +10,7 @@ function mockViewport() {
   };
   const frames = new Map();
   const children = [];
+  const canvases = [];
   const resizeCallbacks = new Set();
   let frameId = 0;
   let submissions = 0;
@@ -28,16 +29,27 @@ function mockViewport() {
     destroy() {},
   };
   const gpuContext = { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) };
-  const createElement = (tag) => Object.assign(new EventTarget(), {
-    style: {}, dataset: {},
-    ...(tag === 'canvas' && { getContext: () => gpuContext }),
-    setAttribute() {},
-    appendChild(child) { child.parentElement = this; children.push(child); },
-    remove() { this.parentElement = null; },
-  });
+  const createElement = (tag) => {
+    const element = Object.assign(new EventTarget(), {
+      style: {}, dataset: {},
+      ...(tag === 'canvas' && { getContext: () => gpuContext }),
+      setAttribute() {},
+      appendChild(child) { child.parentElement = this; children.push(child); },
+      remove() { this.parentElement = null; },
+    });
+    if (tag === 'canvas') canvases.push(element);
+    return element;
+  };
   const viewport = Object.assign(createElement('div'), { clientWidth: 2000, clientHeight: 500, scrollTop: 0, scrollLeft: 0 });
   override('navigator', { gpu: { requestAdapter: async () => ({ requestDevice: async () => device }), getPreferredCanvasFormat: () => 'rgba8unorm' } });
   override('document', { createElement });
+  if (options.devicePixelRatio !== undefined) {
+    override('window', {
+      devicePixelRatio: options.devicePixelRatio,
+      addEventListener() {},
+      removeEventListener() {},
+    });
+  }
   override('ResizeObserver', class {
     constructor(callback) { this.callback = callback; }
     observe() { resizeCallbacks.add(this.callback); }
@@ -47,6 +59,7 @@ function mockViewport() {
   override('cancelAnimationFrame', (id) => frames.delete(id));
   return {
     viewport,
+    canvases,
     get submissions() { return submissions; },
     frame(now = performance.now()) {
       const callbacks = [...frames.values()];
@@ -167,6 +180,36 @@ test('opens the requested page and reports a frame only after its preview was su
     env.frame();
     assert.equal(frames.at(-1).activePage, 3);
     assert.deepEqual(frames.at(-1).paintedPageIndices, [2]);
+  } finally {
+    controller?.dispose();
+    env.restore();
+  }
+});
+
+test('sizes the canvas backing store with devicePixelRatio while keeping CSS layout pixels', async () => {
+  const env = mockViewport({ devicePixelRatio: 2 });
+  const provider = {
+    kind: 'webapi',
+    async open() {
+      return { pageCount: 1, pages: [{ index: 0, widthPts: 600, heightPts: 800, rotation: 0 }] };
+    },
+    renderPreview({ pageIndex, dpi }) {
+      return Promise.resolve({ source: {}, width: 800, height: 1067, dpi, pageIndex, kind: 'preview' });
+    },
+    renderTile: () => new Promise(() => {}),
+    dispose() {},
+  };
+  let controller;
+  try {
+    controller = await createPdfGpuViewer({ container: env.viewport, provider });
+    await controller.load('fixture.pdf');
+    await new Promise(setImmediate);
+    env.frame();
+    const canvas = env.canvases[0];
+    assert.equal(canvas.style.width, '2000px');
+    assert.equal(canvas.style.height, '500px');
+    assert.equal(canvas.width, 4000);
+    assert.equal(canvas.height, 1000);
   } finally {
     controller?.dispose();
     env.restore();

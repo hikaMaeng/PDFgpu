@@ -47,6 +47,7 @@
   - `options.fitMode`: `'none' | 'width' | 'height' | 'page'`
   - `options.scrollMode`: `'continuous' | 'page'`
   - `options.detailDpi`: detail tile 래스터 요청 DPI입니다. `144..384` 범위에서 48 DPI 단위로 정규화됩니다.
+  - `options.pixelRatio`: 합성 캔버스 backing store의 기기 픽셀 비율입니다. 레이아웃·타일 좌표는 CSS 픽셀을 유지하고 렌더러가 backing 해상도만 확대합니다. 기본값은 `window.devicePixelRatio`(브라우저 밖에서는 `1`)이며, 창 크기 변경 시 현재 값을 다시 읽습니다.
   - `options.colorAdjustments`: 초기 페이지 표시 색상입니다. `invert` 기본값은 `false`, `brightness` 기본값은 `0`입니다.
   - `options.transparentBackground`: 페이지 사이와 바깥을 투명하게 렌더링해 컨테이너 배경을 표시합니다. 기본값은 `false`입니다.
   - `options.deskew`: PDFium 스캔 페이지의 작은 기울기를 표시할 때 자동 보정합니다. 기본값은 `false`입니다.

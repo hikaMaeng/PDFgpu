@@ -71,6 +71,15 @@ function clamp(min: number, max: number, value: number) {
   return Math.max(min, Math.min(max, value));
 }
 
+function positiveFinite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function defaultPixelRatio(): number {
+  const ratio = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+  return positiveFinite(ratio) ?? 1;
+}
+
 export async function createPdfGpuViewer(options: PdfGpuViewerOptions): Promise<PdfGpuViewerController> {
   const controller = new PdfGpuViewerControllerImpl(options);
   await controller.initialize();
@@ -122,7 +131,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private pendingPaint = false;
   private pendingGeometry = false;
   private resizeObserver?: ResizeObserver;
-  private frameGeometry?: FrameBounds & { layout: LayoutMetrics };
+  private frameGeometry?: FrameBounds & { layout: LayoutMetrics; pixelRatio: number };
+  private readonly configuredPixelRatio?: number;
   private interaction: ViewerInteractionState;
   private minZoom = DEFAULT_MIN_ZOOM;
   private maxZoom = DEFAULT_MAX_ZOOM;
@@ -175,6 +185,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.state.deskew = options.deskew === true;
     this.currentBucketDpi = this.detailDpi;
     this.baseScale = this.state.zoom;
+    this.configuredPixelRatio = positiveFinite(options.pixelRatio);
 
     this.viewport = options.container;
     this.content = document.createElement('div');
@@ -569,7 +580,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.viewport.removeEventListener('wheel', this.onWheel);
     this.viewport.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();
-    if (!this.resizeObserver) window.removeEventListener('resize', this.onResize);
+    if (typeof window !== 'undefined') window.removeEventListener('resize', this.onResize);
 
     this.renderer.dispose();
     this.engine.dispose();
@@ -916,6 +927,9 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private applyCompositedFrame(visiblePages: number[], bounds: FrameBounds, appendDetail: boolean) {
     if (!this.manifest) return;
     const { width, height, top: viewportTop, left: viewportLeft } = bounds;
+    const pixelRatio = this.getPixelRatio();
+    const pixelWidth = Math.max(1, Math.round(width * pixelRatio));
+    const pixelHeight = Math.max(1, Math.round(height * pixelRatio));
 
     // Resize only when the viewport changed. Measured in Chrome before this
     // guard: 550 assignments over 275 frames, every one with the value the
@@ -924,14 +938,16 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     // (`PageRenderer.render2d`) resets its target canvas itself.
     // The style check keeps this correct if anything else (e.g. `initialize`,
     // which sets height '0') touches the styles while the pixel size matches.
+    // The backing store uses device pixels so HiDPI displays keep the rendered
+    // preview/detail rasters at native density; CSS style stays in layout pixels.
     if (
-      this.canvas.width !== width
-      || this.canvas.height !== height
+      this.canvas.width !== pixelWidth
+      || this.canvas.height !== pixelHeight
       || this.canvas.style.height !== `${height}px`
       || this.canvas.style.width !== `${width}px`
     ) {
-      this.canvas.width = width;
-      this.canvas.height = height;
+      this.canvas.width = pixelWidth;
+      this.canvas.height = pixelHeight;
       this.canvas.style.width = `${width}px`;
       this.canvas.style.height = `${height}px`;
       // The sticky canvas is an overlay; cancel its flow height so the first
@@ -1011,6 +1027,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.renderer.render(this.canvas, {
       width,
       height,
+      pixelRatio,
       tiles,
       colorAdjustments: this.state.colorAdjustments,
       appendDetail,
@@ -1293,6 +1310,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       if (this.disposed || this.state.loading || !this.manifest) return;
 
       const bounds = this.viewportBounds();
+      const pixelRatio = this.getPixelRatio();
       const last = this.frameGeometry;
       const sizeChanged = !last || last.width !== bounds.width || last.height !== bounds.height;
       if (last && sizeChanged) {
@@ -1304,9 +1322,10 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
         this.pendingLayout = true;
       }
 
-      const geometryChanged = this.pendingGeometry || sizeChanged
+      const pixelRatioChanged = !last || last.pixelRatio !== pixelRatio;
+      const geometryChanged = this.pendingGeometry || sizeChanged || pixelRatioChanged
         || last.layout !== this.layout || last.left !== bounds.left || last.top !== bounds.top;
-      this.frameGeometry = { ...bounds, layout: this.layout };
+      this.frameGeometry = { ...bounds, layout: this.layout, pixelRatio };
       this.pendingGeometry = false;
       if (this.pendingLayout || geometryChanged) {
         this.pendingLayout = false;
@@ -1388,9 +1407,17 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private onResize = () => {
     if (this.disposed) return;
     const { width, height } = this.viewportBounds();
-    if (this.frameGeometry?.width === width && this.frameGeometry.height === height) return;
+    if (
+      this.frameGeometry?.width === width
+      && this.frameGeometry.height === height
+      && this.frameGeometry.pixelRatio === this.getPixelRatio()
+    ) return;
     this.scheduleFrame();
   };
+
+  private getPixelRatio(): number {
+    return this.configuredPixelRatio ?? defaultPixelRatio();
+  }
 
   private bindEvents() {
     this.viewport.addEventListener('scroll', this.onScroll, { passive: true });
@@ -1401,7 +1428,10 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     if (typeof ResizeObserver === 'function') {
       this.resizeObserver = new ResizeObserver(this.onResize);
       this.resizeObserver.observe(this.viewport);
-    } else window.addEventListener('resize', this.onResize);
+    }
+    // Always bind window resize: moving between displays or changing browser
+    // zoom can change devicePixelRatio without changing the CSS viewport size.
+    if (typeof window !== 'undefined') window.addEventListener('resize', this.onResize);
   }
 
   private setContainerAria() {
