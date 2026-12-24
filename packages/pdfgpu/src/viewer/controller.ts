@@ -2,7 +2,7 @@ import { buildLayout, resolveViewportWindow, spreadRows, visiblePageIndices, win
 import { findPageAtViewportPoint, pageRectToViewportRect, projectOverlaysForVisiblePages, screenRectToAbsoluteRect, viewportToPageRect } from './coordinates.js';
 import { RasterCache } from '../scheduler/byteBudgetCache.js';
 import { DEFAULT_COLOR_ADJUSTMENTS, updateColorAdjustments } from '../render/colorAdjustments.js';
-import { PageRenderer } from '../render/renderer.js';
+import { backingSize, PageRenderer } from '../render/renderer.js';
 import { detailSourceScale, detailTileVisible, previewTask, PREVIEW_DPI, visibleDetailTiles, type RasterTask, type ViewportBounds } from '../scheduler/queue.js';
 import { ProgressiveRasterScheduler, type ViewerRasterSlot } from '../scheduler/progressive.js';
 import { WorkerPoolPdfEngine } from '../engine/workerPoolEngine.js';
@@ -133,6 +133,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private resizeObserver?: ResizeObserver;
   private frameGeometry?: FrameBounds & { layout: LayoutMetrics; pixelRatio: number };
   private readonly configuredPixelRatio?: number;
+  /** Matches the current devicePixelRatio only; replaced on every change, cleared by `dispose`. */
+  private pixelRatioQuery?: MediaQueryList;
   private interaction: ViewerInteractionState;
   private minZoom = DEFAULT_MIN_ZOOM;
   private maxZoom = DEFAULT_MAX_ZOOM;
@@ -581,6 +583,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.viewport.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();
     if (typeof window !== 'undefined') window.removeEventListener('resize', this.onResize);
+    this.pixelRatioQuery?.removeEventListener('change', this.onPixelRatioChange);
+    this.pixelRatioQuery = undefined;
 
     this.renderer.dispose();
     this.engine.dispose();
@@ -928,8 +932,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     if (!this.manifest) return;
     const { width, height, top: viewportTop, left: viewportLeft } = bounds;
     const pixelRatio = this.getPixelRatio();
-    const pixelWidth = Math.max(1, Math.round(width * pixelRatio));
-    const pixelHeight = Math.max(1, Math.round(height * pixelRatio));
+    const { width: pixelWidth, height: pixelHeight } = backingSize({ width, height, pixelRatio });
 
     // Resize only when the viewport changed. Measured in Chrome before this
     // guard: 550 assignments over 275 frames, every one with the value the
@@ -1415,6 +1418,22 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.scheduleFrame();
   };
 
+  private onPixelRatioChange = () => {
+    if (this.disposed) return;
+    this.watchPixelRatio();
+    this.onResize();
+  };
+
+  /** A resolution query matches one ratio, so it is rebuilt after each change. */
+  private watchPixelRatio() {
+    this.pixelRatioQuery?.removeEventListener('change', this.onPixelRatioChange);
+    this.pixelRatioQuery = undefined;
+    if (this.configuredPixelRatio !== undefined) return;
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    this.pixelRatioQuery = window.matchMedia(`(resolution: ${defaultPixelRatio()}dppx)`);
+    this.pixelRatioQuery.addEventListener('change', this.onPixelRatioChange);
+  }
+
   private getPixelRatio(): number {
     return this.configuredPixelRatio ?? defaultPixelRatio();
   }
@@ -1429,9 +1448,10 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       this.resizeObserver = new ResizeObserver(this.onResize);
       this.resizeObserver.observe(this.viewport);
     }
-    // Always bind window resize: moving between displays or changing browser
-    // zoom can change devicePixelRatio without changing the CSS viewport size.
+    // Browser zoom resizes the window even when the container keeps its CSS size.
     if (typeof window !== 'undefined') window.addEventListener('resize', this.onResize);
+    // A ratio change alone (moving to another display) may fire no resize event.
+    this.watchPixelRatio();
   }
 
   private setContainerAria() {

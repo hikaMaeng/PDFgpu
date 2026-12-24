@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { PageRenderer } from '../dist/render/renderer.js';
+import { backingSize, PageRenderer } from '../dist/render/renderer.js';
 
 function createWebGpu(log) {
   const makeTexture = (descriptor) => {
@@ -112,6 +112,16 @@ test('webgpu frames use device pixels for retained textures, scissors and copies
     if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
     else delete globalThis.navigator;
   }
+});
+
+test('backing size stays within the default WebGPU texture limit', () => {
+  assert.deepEqual(backingSize({ width: 4096, height: 600, pixelRatio: 2 }), { ratio: 2, width: 8192, height: 1200 });
+  const wide = backingSize({ width: 4200, height: 600, pixelRatio: 2 });
+  assert.equal(wide.width, 8192);
+  assert.equal(wide.height, Math.round(600 * 8192 / 4200));
+  assert.equal(backingSize({ width: 600, height: 9000 }).height, 8192);
+  // The controller sizes the canvas and the renderer sizes the copy from the same input.
+  assert.deepEqual(backingSize({ width: 4200, height: 600, pixelRatio: wide.ratio }), wide);
 });
 
 test('2d fallback scales the backing canvas and tile drawing by pixelRatio', () => {

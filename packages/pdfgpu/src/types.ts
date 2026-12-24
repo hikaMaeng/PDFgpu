@@ -131,8 +131,8 @@ export interface PdfGpuViewerOptions {
   /**
    * Device pixel ratio for the composited canvas backing store. Frame and tile
    * coordinates stay in CSS pixels. Defaults to `window.devicePixelRatio`
-   * (or 1 outside a browser) and is read again when the window resizes so a
-   * display or zoom change does not leave a stale backing resolution.
+   * (or 1 outside a browser) and follows display and zoom changes. The ratio
+   * is lowered when a backing side would exceed 8192 pixels.
    */
   pixelRatio?: number;
   /** Expose the container background outside the PDF pages. Defaults to false. */

@@ -48,6 +48,7 @@ function mockViewport(options = {}) {
       devicePixelRatio: options.devicePixelRatio,
       addEventListener() {},
       removeEventListener() {},
+      matchMedia: options.matchMedia,
     });
   }
   override('ResizeObserver', class {
@@ -210,6 +211,50 @@ test('sizes the canvas backing store with devicePixelRatio while keeping CSS lay
     assert.equal(canvas.style.height, '500px');
     assert.equal(canvas.width, 4000);
     assert.equal(canvas.height, 1000);
+  } finally {
+    controller?.dispose();
+    env.restore();
+  }
+});
+
+test('follows a devicePixelRatio change that fires no resize event', async () => {
+  const queries = [];
+  const matchMedia = (query) => {
+    const entry = Object.assign(new EventTarget(), { query, listeners: 0 });
+    const add = entry.addEventListener.bind(entry);
+    const remove = entry.removeEventListener.bind(entry);
+    entry.addEventListener = (...args) => { entry.listeners += 1; add(...args); };
+    entry.removeEventListener = (...args) => { entry.listeners -= 1; remove(...args); };
+    queries.push(entry);
+    return entry;
+  };
+  const env = mockViewport({ devicePixelRatio: 1, matchMedia });
+  const provider = {
+    kind: 'webapi',
+    async open() {
+      return { pageCount: 1, pages: [{ index: 0, widthPts: 600, heightPts: 800, rotation: 0 }] };
+    },
+    renderPreview: ({ pageIndex, dpi }) => Promise.resolve({ source: {}, width: 800, height: 1067, dpi, pageIndex, kind: 'preview' }),
+    renderTile: () => new Promise(() => {}),
+    dispose() {},
+  };
+  let controller;
+  try {
+    controller = await createPdfGpuViewer({ container: env.viewport, provider });
+    await controller.load('fixture.pdf');
+    await new Promise(setImmediate);
+    env.frame();
+    assert.equal(env.canvases[0].width, 2000);
+    for (const ratio of [2, 1.5]) {
+      window.devicePixelRatio = ratio;
+      queries.at(-1).dispatchEvent(new Event('change'));
+      env.frame();
+      assert.equal(env.canvases[0].width, 2000 * ratio);
+    }
+    assert.deepEqual(queries.map(({ query }) => query), ['(resolution: 1dppx)', '(resolution: 2dppx)', '(resolution: 1.5dppx)']);
+    assert.deepEqual(queries.map(({ listeners }) => listeners), [0, 0, 1]);
+    controller.dispose();
+    assert.equal(queries.at(-1).listeners, 0);
   } finally {
     controller?.dispose();
     env.restore();

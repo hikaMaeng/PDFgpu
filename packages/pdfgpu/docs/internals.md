@@ -43,8 +43,12 @@ preview로 남습니다. zoom 0.5 / 1 / 2 회귀 테스트가
   보관 프레임의 한도(`MAX_RETAINED_FRAME_PIXELS`)도 backing 픽셀 기준으로 검사합니다.
 - Canvas 2D 폴백은 합성 캔버스도 backing 기기 픽셀로 만들고 컨텍스트 transform으로
   CSS 좌표 타일을 그립니다. 출력 캔버스에도 같은 크기를 적용합니다.
-- 창 크기 이벤트에서 `devicePixelRatio` 변화도 감지합니다. CSS 뷰포트 크기가 그대로여도
-  디스플레이 이동이나 브라우저 확대 변경이 다음 프레임에서 캔버스와 프레임을 다시 그립니다.
+- backing store의 한 변은 8192px(WebGPU 기본 `maxTextureDimension2D`)까지입니다. 넘으면
+  `backingSize`가 비율을 낮춥니다. WebGPU는 초과를 예외로 알리지 않아, 제한이 없으면
+  `backend`가 `webgpu`인 채 흰 화면이 됩니다. 컨트롤러와 렌더러가 같은 함수를 씁니다.
+- `devicePixelRatio` 변화는 `matchMedia('(resolution: …dppx)')`의 `change`와 창 `resize`로
+  감지합니다. 비율만 바뀌면 `resize`가 오지 않을 수 있습니다. 쿼리는 한 비율에만 맞으므로
+  바뀔 때마다 다시 만들고 `dispose`에서 해제합니다. `options.pixelRatio`를 주면 만들지 않습니다.
 
 ## 캐시
 

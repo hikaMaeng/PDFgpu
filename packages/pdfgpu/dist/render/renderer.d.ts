@@ -10,14 +10,36 @@ export type RenderedTile = {
     detail?: boolean;
 };
 export type Frame = {
+    /** Viewport size in CSS/layout pixels; tile coordinates use the same space. */
     width: number;
     height: number;
+    /**
+     * Device pixels per CSS pixel for the target canvas backing store.
+     * Frame/tile geometry stays in CSS pixels; the renderer scales the backing
+     * attachment, retained texture, scissor rects and 2D fallback by this ratio.
+     * Defaults to 1 when omitted.
+     */
+    pixelRatio?: number;
     tiles: RenderedTile[];
     colorAdjustments?: PdfGpuColorAdjustmentState;
     /** Only visible detail tiles changed and the previously composited pixels still match. */
     appendDetail?: boolean;
 };
 declare function scheduleRecovery(callback: () => void, delay: number): () => void;
+/**
+ * Backing store size of a `width` x `height` CSS pixel frame.
+ *
+ * The ratio is lowered when either side would exceed `MAX_BACKING_DIMENSION`:
+ * WebGPU reports an oversized canvas texture as an asynchronous validation
+ * error, so the canvas would go blank without an exception or a fallback.
+ * The controller and the renderer both size from here so the canvas, the
+ * retained texture and the copy extent cannot disagree.
+ */
+export declare function backingSize({ width, height, pixelRatio }: Pick<Frame, 'width' | 'height' | 'pixelRatio'>): {
+    ratio: number;
+    width: number;
+    height: number;
+};
 export declare class PageRenderer {
     private readonly transparentBackground;
     private readonly scheduleDeviceRecovery;

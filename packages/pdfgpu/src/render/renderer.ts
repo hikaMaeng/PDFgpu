@@ -71,6 +71,8 @@ const VERTEX_STRIDE = 4;
 const DEVICE_RETRY_DELAYS = [0, 100, 250] as const;
 const DEVICE_STABLE_MS = 5_000;
 const MAX_RETAINED_FRAME_PIXELS = 4096 * 4096;
+/** Default WebGPU `maxTextureDimension2D`; the device is requested without raised limits. */
+const MAX_BACKING_DIMENSION = 8192;
 
 function scheduleRecovery(callback: () => void, delay: number): () => void {
   const timer = setTimeout(callback, delay);
@@ -98,14 +100,22 @@ function imageSize(source: PdfImageSource): { width: number; height: number } {
   return { width: 1, height: 1 };
 }
 
-function framePixelSize(frame: Frame) {
-  const ratio = frame.pixelRatio && Number.isFinite(frame.pixelRatio) && frame.pixelRatio > 0
-    ? frame.pixelRatio
-    : 1;
+/**
+ * Backing store size of a `width` x `height` CSS pixel frame.
+ *
+ * The ratio is lowered when either side would exceed `MAX_BACKING_DIMENSION`:
+ * WebGPU reports an oversized canvas texture as an asynchronous validation
+ * error, so the canvas would go blank without an exception or a fallback.
+ * The controller and the renderer both size from here so the canvas, the
+ * retained texture and the copy extent cannot disagree.
+ */
+export function backingSize({ width, height, pixelRatio }: Pick<Frame, 'width' | 'height' | 'pixelRatio'>) {
+  const requested = pixelRatio && Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1;
+  const ratio = Math.min(requested, MAX_BACKING_DIMENSION / Math.max(1, width, height));
   return {
     ratio,
-    width: Math.max(1, Math.round(frame.width * ratio)),
-    height: Math.max(1, Math.round(frame.height * ratio)),
+    width: Math.max(1, Math.round(width * ratio)),
+    height: Math.max(1, Math.round(height * ratio)),
   };
 }
 
@@ -319,7 +329,7 @@ export class PageRenderer {
 
     if (this._backend === 'webgpu' && this.device && this.context && this.pipeline && this.sampler) {
       try {
-        const pixel = framePixelSize(frame);
+        const pixel = backingSize(frame);
         if (frame.appendDetail && !this.retainFailed && pixel.width * pixel.height <= MAX_RETAINED_FRAME_PIXELS
           && frame.tiles.every((tile) => !tile.rotation)) {
           try {
@@ -470,7 +480,7 @@ export class PageRenderer {
 
   private renderWebGpu(frame: Frame, retain = false) {
     if (!this.device || !this.context || !this.pipeline || !this.sampler || !this.colorUniformBuffer || !this.colorBindGroup) return;
-    const pixel = framePixelSize(frame);
+    const pixel = backingSize(frame);
     const retained = retain ? this.getRetainedFrame(pixel.width, pixel.height) : undefined;
     const sources = retained?.sources;
     const append = !!sources?.size;
@@ -692,7 +702,7 @@ export class PageRenderer {
   }
 
   private render2d(canvas: HTMLCanvasElement, frame: Frame): void {
-    const pixel = framePixelSize(frame);
+    const pixel = backingSize(frame);
     const composed = this.getFrameCanvas(pixel.width, pixel.height);
     if (!composed) return;
 

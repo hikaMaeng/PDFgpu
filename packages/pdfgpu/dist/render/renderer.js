@@ -10,6 +10,8 @@ const VERTEX_STRIDE = 4;
 const DEVICE_RETRY_DELAYS = [0, 100, 250];
 const DEVICE_STABLE_MS = 5000;
 const MAX_RETAINED_FRAME_PIXELS = 4096 * 4096;
+/** Default WebGPU `maxTextureDimension2D`; the device is requested without raised limits. */
+const MAX_BACKING_DIMENSION = 8192;
 function scheduleRecovery(callback, delay) {
     const timer = setTimeout(callback, delay);
     return () => clearTimeout(timer);
@@ -33,6 +35,24 @@ function imageSize(source) {
         };
     }
     return { width: 1, height: 1 };
+}
+/**
+ * Backing store size of a `width` x `height` CSS pixel frame.
+ *
+ * The ratio is lowered when either side would exceed `MAX_BACKING_DIMENSION`:
+ * WebGPU reports an oversized canvas texture as an asynchronous validation
+ * error, so the canvas would go blank without an exception or a fallback.
+ * The controller and the renderer both size from here so the canvas, the
+ * retained texture and the copy extent cannot disagree.
+ */
+export function backingSize({ width, height, pixelRatio }) {
+    const requested = pixelRatio && Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1;
+    const ratio = Math.min(requested, MAX_BACKING_DIMENSION / Math.max(1, width, height));
+    return {
+        ratio,
+        width: Math.max(1, Math.round(width * ratio)),
+        height: Math.max(1, Math.round(height * ratio)),
+    };
 }
 function vertexData(tile, frameWidth, frameHeight, paper = false) {
     const x0 = tile.left;
@@ -227,7 +247,8 @@ export class PageRenderer {
         }
         if (this._backend === 'webgpu' && this.device && this.context && this.pipeline && this.sampler) {
             try {
-                if (frame.appendDetail && !this.retainFailed && frame.width * frame.height <= MAX_RETAINED_FRAME_PIXELS
+                const pixel = backingSize(frame);
+                if (frame.appendDetail && !this.retainFailed && pixel.width * pixel.height <= MAX_RETAINED_FRAME_PIXELS
                     && frame.tiles.every((tile) => !tile.rotation)) {
                     try {
                         this.renderWebGpu(frame, true);
@@ -239,7 +260,7 @@ export class PageRenderer {
                         console.warn('[pdfgpu] retained frame unavailable; using direct composition', error);
                     }
                 }
-                if (this.retainedFrame?.width !== frame.width || this.retainedFrame.height !== frame.height)
+                if (this.retainedFrame?.width !== pixel.width || this.retainedFrame.height !== pixel.height)
                     this.releaseRetainedFrame();
                 else
                     this.retainedFrame.sources.clear();
@@ -381,7 +402,8 @@ export class PageRenderer {
     renderWebGpu(frame, retain = false) {
         if (!this.device || !this.context || !this.pipeline || !this.sampler || !this.colorUniformBuffer || !this.colorBindGroup)
             return;
-        const retained = retain ? this.getRetainedFrame(frame.width, frame.height) : undefined;
+        const pixel = backingSize(frame);
+        const retained = retain ? this.getRetainedFrame(pixel.width, pixel.height) : undefined;
         const sources = retained?.sources;
         const append = !!sources?.size;
         const tiles = append
@@ -455,10 +477,10 @@ export class PageRenderer {
             for (const item of drawable) {
                 if (item.clip !== clip) {
                     clip = item.clip;
-                    const left = clip ? Math.max(0, Math.round(clip.left)) : 0;
-                    const top = clip ? Math.max(0, Math.round(clip.top)) : 0;
-                    const right = clip ? Math.min(frame.width, Math.round(clip.left + clip.width)) : frame.width;
-                    const bottom = clip ? Math.min(frame.height, Math.round(clip.top + clip.height)) : frame.height;
+                    const left = clip ? Math.max(0, Math.round(clip.left * pixel.ratio)) : 0;
+                    const top = clip ? Math.max(0, Math.round(clip.top * pixel.ratio)) : 0;
+                    const right = clip ? Math.min(pixel.width, Math.round((clip.left + clip.width) * pixel.ratio)) : pixel.width;
+                    const bottom = clip ? Math.min(pixel.height, Math.round((clip.top + clip.height) * pixel.ratio)) : pixel.height;
                     outside = left >= right || top >= bottom;
                     if (!outside)
                         pass.setScissorRect(left, top, right - left, bottom - top);
@@ -471,7 +493,7 @@ export class PageRenderer {
         }
         pass.end();
         if (retained) {
-            encoder.copyTextureToTexture({ texture: retained.texture }, { texture: target }, [frame.width, frame.height]);
+            encoder.copyTextureToTexture({ texture: retained.texture }, { texture: target }, [pixel.width, pixel.height]);
         }
         this.device.queue.submit([encoder.finish()]);
         if (retained)
@@ -593,17 +615,21 @@ export class PageRenderer {
         this.lastColorAdjustments = null;
     }
     render2d(canvas, frame) {
-        const composed = this.getFrameCanvas(frame.width, frame.height);
+        const pixel = backingSize(frame);
+        const composed = this.getFrameCanvas(pixel.width, pixel.height);
         if (!composed)
             return;
         const ctx = this.frameContext;
         if (ctx) {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
             if (this.transparentBackground)
-                ctx.clearRect(0, 0, frame.width, frame.height);
+                ctx.clearRect(0, 0, pixel.width, pixel.height);
             else {
                 ctx.fillStyle = '#fff';
-                ctx.fillRect(0, 0, frame.width, frame.height);
+                ctx.fillRect(0, 0, pixel.width, pixel.height);
             }
+            // Tiles stay in CSS/layout coordinates; the backing canvas is device pixels.
+            ctx.setTransform(pixel.ratio, 0, 0, pixel.ratio, 0, 0);
         }
         const filledPaper = this.transparentBackground ? new Set() : null;
         if (ctx)
@@ -631,12 +657,12 @@ export class PageRenderer {
         const context2d = canvas.getContext('2d');
         if (!context2d)
             throw new Error('2d context unavailable');
-        if (canvas.width !== composed.width)
-            canvas.width = composed.width;
-        if (canvas.height !== composed.height)
-            canvas.height = composed.height;
+        if (canvas.width !== pixel.width)
+            canvas.width = pixel.width;
+        if (canvas.height !== pixel.height)
+            canvas.height = pixel.height;
         context2d.globalCompositeOperation = 'copy';
-        context2d.drawImage(composed, 0, 0, composed.width, composed.height);
+        context2d.drawImage(composed, 0, 0);
         if (this._backend !== 'error' && this._backend !== 'webgpu') {
             this._backend = 'unsupported';
         }

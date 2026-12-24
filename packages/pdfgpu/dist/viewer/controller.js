@@ -2,7 +2,7 @@ import { buildLayout, resolveViewportWindow, spreadRows, visiblePageIndices, win
 import { findPageAtViewportPoint, pageRectToViewportRect, projectOverlaysForVisiblePages, screenRectToAbsoluteRect, viewportToPageRect } from './coordinates.js';
 import { RasterCache } from '../scheduler/byteBudgetCache.js';
 import { DEFAULT_COLOR_ADJUSTMENTS, updateColorAdjustments } from '../render/colorAdjustments.js';
-import { PageRenderer } from '../render/renderer.js';
+import { backingSize, PageRenderer } from '../render/renderer.js';
 import { detailSourceScale, detailTileVisible, previewTask, PREVIEW_DPI, visibleDetailTiles } from '../scheduler/queue.js';
 import { ProgressiveRasterScheduler } from '../scheduler/progressive.js';
 import { WorkerPoolPdfEngine } from '../engine/workerPoolEngine.js';
@@ -30,6 +30,13 @@ const VIEWPORT_REGION_LABEL = 'PDF viewer';
 const PAGE_TEXT_LAYER_TESTID = 'pdfgpu-text-layer';
 function clamp(min, max, value) {
     return Math.max(min, Math.min(max, value));
+}
+function positiveFinite(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+function defaultPixelRatio() {
+    const ratio = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    return positiveFinite(ratio) ?? 1;
 }
 export async function createPdfGpuViewer(options) {
     const controller = new PdfGpuViewerControllerImpl(options);
@@ -126,9 +133,17 @@ class PdfGpuViewerControllerImpl {
             if (this.disposed)
                 return;
             const { width, height } = this.viewportBounds();
-            if (this.frameGeometry?.width === width && this.frameGeometry.height === height)
+            if (this.frameGeometry?.width === width
+                && this.frameGeometry.height === height
+                && this.frameGeometry.pixelRatio === this.getPixelRatio())
                 return;
             this.scheduleFrame();
+        };
+        this.onPixelRatioChange = () => {
+            if (this.disposed)
+                return;
+            this.watchPixelRatio();
+            this.onResize();
         };
         this.container = options.container;
         this.engine = options.provider ?? options.engine;
@@ -170,6 +185,7 @@ class PdfGpuViewerControllerImpl {
         this.state.deskew = options.deskew === true;
         this.currentBucketDpi = this.detailDpi;
         this.baseScale = this.state.zoom;
+        this.configuredPixelRatio = positiveFinite(options.pixelRatio);
         this.viewport = options.container;
         this.content = document.createElement('div');
         this.canvas = document.createElement('canvas');
@@ -537,8 +553,10 @@ class PdfGpuViewerControllerImpl {
         this.viewport.removeEventListener('wheel', this.onWheel);
         this.viewport.removeEventListener('keydown', this.onKeyDown);
         this.resizeObserver?.disconnect();
-        if (!this.resizeObserver)
+        if (typeof window !== 'undefined')
             window.removeEventListener('resize', this.onResize);
+        this.pixelRatioQuery?.removeEventListener('change', this.onPixelRatioChange);
+        this.pixelRatioQuery = undefined;
         this.renderer.dispose();
         this.engine.dispose();
         this.previewCache.clear();
@@ -880,6 +898,8 @@ class PdfGpuViewerControllerImpl {
         if (!this.manifest)
             return;
         const { width, height, top: viewportTop, left: viewportLeft } = bounds;
+        const pixelRatio = this.getPixelRatio();
+        const { width: pixelWidth, height: pixelHeight } = backingSize({ width, height, pixelRatio });
         // Resize only when the viewport changed. Measured in Chrome before this
         // guard: 550 assignments over 275 frames, every one with the value the
         // canvas already had (0 real resizes, 0 context reconfigures). Clearing
@@ -887,12 +907,14 @@ class PdfGpuViewerControllerImpl {
         // (`PageRenderer.render2d`) resets its target canvas itself.
         // The style check keeps this correct if anything else (e.g. `initialize`,
         // which sets height '0') touches the styles while the pixel size matches.
-        if (this.canvas.width !== width
-            || this.canvas.height !== height
+        // The backing store uses device pixels so HiDPI displays keep the rendered
+        // preview/detail rasters at native density; CSS style stays in layout pixels.
+        if (this.canvas.width !== pixelWidth
+            || this.canvas.height !== pixelHeight
             || this.canvas.style.height !== `${height}px`
             || this.canvas.style.width !== `${width}px`) {
-            this.canvas.width = width;
-            this.canvas.height = height;
+            this.canvas.width = pixelWidth;
+            this.canvas.height = pixelHeight;
             this.canvas.style.width = `${width}px`;
             this.canvas.style.height = `${height}px`;
             // The sticky canvas is an overlay; cancel its flow height so the first
@@ -967,6 +989,7 @@ class PdfGpuViewerControllerImpl {
         this.renderer.render(this.canvas, {
             width,
             height,
+            pixelRatio,
             tiles,
             colorAdjustments: this.state.colorAdjustments,
             appendDetail,
@@ -1250,6 +1273,7 @@ class PdfGpuViewerControllerImpl {
             if (this.disposed || this.state.loading || !this.manifest)
                 return;
             const bounds = this.viewportBounds();
+            const pixelRatio = this.getPixelRatio();
             const last = this.frameGeometry;
             const sizeChanged = !last || last.width !== bounds.width || last.height !== bounds.height;
             if (last && sizeChanged) {
@@ -1260,9 +1284,10 @@ class PdfGpuViewerControllerImpl {
                 this.scheduler.invalidate();
                 this.pendingLayout = true;
             }
-            const geometryChanged = this.pendingGeometry || sizeChanged
+            const pixelRatioChanged = !last || last.pixelRatio !== pixelRatio;
+            const geometryChanged = this.pendingGeometry || sizeChanged || pixelRatioChanged
                 || last.layout !== this.layout || last.left !== bounds.left || last.top !== bounds.top;
-            this.frameGeometry = { ...bounds, layout: this.layout };
+            this.frameGeometry = { ...bounds, layout: this.layout, pixelRatio };
             this.pendingGeometry = false;
             if (this.pendingLayout || geometryChanged) {
                 this.pendingLayout = false;
@@ -1302,6 +1327,20 @@ class PdfGpuViewerControllerImpl {
         this.snapshot = next;
         this.listeners.forEach((listener) => listener(this.snapshot));
     }
+    /** A resolution query matches one ratio, so it is rebuilt after each change. */
+    watchPixelRatio() {
+        this.pixelRatioQuery?.removeEventListener('change', this.onPixelRatioChange);
+        this.pixelRatioQuery = undefined;
+        if (this.configuredPixelRatio !== undefined)
+            return;
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function')
+            return;
+        this.pixelRatioQuery = window.matchMedia(`(resolution: ${defaultPixelRatio()}dppx)`);
+        this.pixelRatioQuery.addEventListener('change', this.onPixelRatioChange);
+    }
+    getPixelRatio() {
+        return this.configuredPixelRatio ?? defaultPixelRatio();
+    }
     bindEvents() {
         this.viewport.addEventListener('scroll', this.onScroll, { passive: true });
         this.viewport.addEventListener('wheel', this.onWheel, { passive: false });
@@ -1312,8 +1351,11 @@ class PdfGpuViewerControllerImpl {
             this.resizeObserver = new ResizeObserver(this.onResize);
             this.resizeObserver.observe(this.viewport);
         }
-        else
+        // Browser zoom resizes the window even when the container keeps its CSS size.
+        if (typeof window !== 'undefined')
             window.addEventListener('resize', this.onResize);
+        // A ratio change alone (moving to another display) may fire no resize event.
+        this.watchPixelRatio();
     }
     setContainerAria() {
         this.viewport.style.position = this.viewport.style.position || 'relative';
