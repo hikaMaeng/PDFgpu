@@ -1,5 +1,7 @@
 const { test, expect } = require('@playwright/test');
-const { resolve } = require('node:path');
+const { readFileSync } = require('node:fs');
+const { createServer } = require('node:http');
+const { extname, resolve } = require('node:path');
 const { deflateSync } = require('node:zlib');
 const { decodePng } = require('./lib/png');
 
@@ -67,36 +69,66 @@ function lineSlope(png, { left, right, row, radius }) {
   return Math.atan2(measure(right) - measure(left), right - left) * 180 / Math.PI;
 }
 
+const DIST = resolve(__dirname, '../../packages/pdfgpu/dist');
+const PDFIUM = resolve(__dirname, '../../node_modules/@embedpdf/pdfium/dist');
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.pdf': 'application/pdf' };
+
+// The two PDFium specifiers a bundler normally resolves. Import maps do not reach
+// workers, so the server rewrites them; everything else is served as built.
+function pdfiumCore() {
+  let source = readFileSync(resolve(DIST, 'engine/pdfiumCore.js'), 'utf8');
+  for (const [from, to] of [
+    ["import('@embedpdf/pdfium')", "import('/pdfium/index.browser.js')"],
+    ["import('@embedpdf/pdfium/pdfium.wasm?url')", "Promise.resolve({ default: '/pdfium/pdfium.wasm' })"],
+  ]) {
+    if (!source.includes(from)) throw new Error(`pdfiumCore.js no longer contains ${from}`);
+    source = source.replace(from, to);
+  }
+  return source;
+}
+
+function respond(pathname) {
+  if (pathname === '/harness.html') return '<!doctype html><main><div id="viewer" style="width: 865px; height: 595px"></div></main>';
+  if (pathname === '/deskew.pdf') return scannedPdf();
+  if (pathname === '/dist/engine/pdfiumCore.js') return pdfiumCore();
+  if (pathname.startsWith('/dist/')) return readFileSync(resolve(DIST, pathname.slice('/dist/'.length)));
+  if (pathname.startsWith('/pdfium/')) return readFileSync(resolve(PDFIUM, pathname.slice('/pdfium/'.length)));
+  return undefined;
+}
+
 let server;
 let origin;
 
 test.use({ deviceScaleFactor: 2 });
 
 test.beforeAll(async () => {
-  const { createServer } = await import('vite');
-  server = await createServer({
-    root: resolve(__dirname, '../..'),
-    configFile: false,
-    server: { host: '127.0.0.1', port: 0 },
+  server = createServer((request, response) => {
+    const { pathname } = new URL(request.url, 'http://localhost');
+    try {
+      const body = respond(pathname);
+      response.writeHead(body === undefined ? 404 : 200, { 'content-type': TYPES[extname(pathname)] ?? 'text/plain' });
+      response.end(body);
+    } catch (error) {
+      response.writeHead(500, { 'content-type': 'text/plain' });
+      response.end(String(error));
+    }
   });
-  await server.listen();
-  origin = `http://127.0.0.1:${server.httpServer.address().port}`;
+  await new Promise((done, fail) => server.once('error', fail).listen(0, '127.0.0.1', done));
+  origin = `http://127.0.0.1:${server.address().port}`;
 });
 
-test.afterAll(async () => { await server?.close(); });
+test.afterAll(async () => {
+  server?.closeAllConnections();
+  await new Promise((done) => (server ? server.close(done) : done()));
+});
 
 for (const backend of ['webgpu', 'unsupported']) test(`corrects opposite scan angles with ${backend === 'webgpu' ? 'WebGPU' : 'Canvas 2D'}`, async ({ page }) => {
-  await page.route(`${origin}/deskew-harness`, (route) => route.fulfill({
-    contentType: 'text/html',
-    body: '<!doctype html><main><div id="viewer" style="width: 865px; height: 595px"></div></main>',
-  }));
-  await page.route(`${origin}/deskew.pdf`, (route) => route.fulfill({ contentType: 'application/pdf', body: scannedPdf() }));
   if (backend === 'unsupported') await page.addInitScript(() => Object.defineProperty(navigator, 'gpu', { value: undefined }));
-  await page.goto(`${origin}/deskew-harness`);
+  await page.goto(`${origin}/harness.html`);
   const hasAdapter = await page.evaluate(async () => Boolean(await navigator.gpu?.requestAdapter()));
   test.skip(backend === 'webgpu' && !hasAdapter && process.env.PDFGPU_REQUIRE_WEBGPU !== '1', 'WebGPU adapter unavailable');
   await page.evaluate(async () => {
-    const { createPdfDocumentEngine, createPdfGpuViewer } = await import('/packages/pdfgpu/dist/index.js');
+    const { createPdfDocumentEngine, createPdfGpuViewer } = await import('/dist/index.js');
     const engine = await createPdfDocumentEngine({ poolSize: 3 });
     const render = engine.tryRenderForViewer.bind(engine);
     const requests = [];
