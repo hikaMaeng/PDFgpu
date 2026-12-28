@@ -43,7 +43,7 @@
 
 - 캐시 키: `kind/pageIndex/dpiBucket/tileX/tileY`
 - 캐시는 프리뷰 64 MiB와 상세 타일 128 MiB를 사용합니다. 사전 로딩은 화면에 보이는 프리뷰와 더 가까운 프리뷰를 보호합니다.
-- 화면 프리뷰는 즉시 검토합니다. 상세 타일은 화면이 200ms 안정된 후, 양방향 프리캐시는 이동이 500ms 멈춘 후 시작합니다.
+- 화면에 보이는 미리보기와 다음 펼침을 먼저 준비합니다. 페이지 이동이 400ms 멈추면 상세 타일을 그립니다.
 - 스케줄러는 최신 viewport, 방향별 탐색 위치와 진행 중인 요청만 유지합니다. 상세 타일의 범위는 현재 viewport와 겹치는 영역입니다.
 
 ## 3) Viewer Layer (`viewer/`)
@@ -62,7 +62,7 @@
 - 렌더 상태 변경은 shell에서 관리하고, 실제 픽셀은 캔버스 합성으로 표시
 - 스크롤/줌/페이지 점프는 raster IO를 기다리지 않습니다. viewport는 manifest 기반 page shell을 즉시 이동시키고, background loader가 완료한 이미지만 cache에서 canvas로 합성합니다.
 - 로컬 앱의 PDFium 워커 4개는 전진 프리뷰, 후진 프리뷰, 상세 A, 상세 B를 맡습니다. 뷰어 스케줄러는 워커마다 응답을 받은 뒤 다음 요청을 발행합니다.
-- 프리캐시는 캐시 슬롯과 메모리에 여유가 있는 동안 각 방향으로 한 장씩 확장합니다. 메인 스레드 및 원격 공급자는 앞뒤 두 장으로 제한합니다.
+- 현재 화면의 첫 쪽과 마지막 쪽을 기준으로 이동 방향과 속도에 따라 미리 그릴 범위를 정합니다. 내려받은 쪽을 알려 주는 공급자는 해당 범위에서 준비된 쪽만 그립니다.
 - `viewer/interaction.ts`는 순수 상태 reducer입니다. `scroll`은 native scroll을
   유지하고 `single`/`double`은 threshold wheel과 PageUp/PageDown을 bounded
   navigation effect로 변환합니다. 컨트롤러가 viewport의 `wheel`과 `keydown`을 이

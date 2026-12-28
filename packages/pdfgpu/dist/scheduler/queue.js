@@ -46,3 +46,15 @@ export function visibleDetailTiles(page, viewport, dpi, sourceScale, rasterWidth
     }
     return tiles.sort((a, b) => a.distance - b.distance).map(({ task }) => task);
 }
+/** Layout remains at 96 DPI. Only the bitmap allocation shrinks for large sheets. */
+export function fitPreview(page, budget) {
+    const width = page.widthPts / 72;
+    const height = page.heightPts / 72;
+    const dpi = Math.min(PREVIEW_DPI, 8192 / Math.max(width, height), Math.sqrt(Math.max(1, budget / 4)) / Math.sqrt(width * height));
+    const size = (scale) => 4 * Math.max(1, Math.round(width * scale)) * Math.max(1, Math.round(height * scale));
+    // Rounded integer dimensions can cross the budget on extreme aspect ratios.
+    let scale = dpi;
+    while (size(scale) > Math.max(4, budget))
+        scale *= 0.99;
+    return { dpi: scale, bytes: size(scale) };
+}

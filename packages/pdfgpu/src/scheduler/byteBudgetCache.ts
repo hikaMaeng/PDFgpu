@@ -99,6 +99,12 @@ export class RasterCache {
     protectedKeys: ReadonlySet<string> = new Set(),
   ) {
     const bytes = estimateBytes(entry.width, entry.height);
+    // Never retain a new protected bitmap that cannot coexist with the pinned set.
+    const prior = this.entriesMap.get(entry.key);
+    if (protectedKeys.has(entry.key) && !this.canFit(bytes - (prior?.bytes ?? 0), protectedKeys)) {
+      if (prior?.source !== entry.source) this.releaseSource(entry.source);
+      return;
+    }
     const normalized: CachedRaster = {
       key: entry.key,
       kind: entry.kind,
@@ -116,7 +122,7 @@ export class RasterCache {
       source: entry.source,
       bytes
     };
-    const existing = this.entriesMap.get(entry.key);
+    const existing = prior;
     if (existing) {
       this.bytesUsed -= existing.bytes;
       if (existing.source !== normalized.source) {

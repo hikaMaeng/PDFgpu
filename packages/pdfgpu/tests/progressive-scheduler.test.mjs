@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { ProgressiveRasterScheduler } from '../dist/scheduler/progressive.js';
-import { previewTask } from '../dist/scheduler/queue.js';
+import { fitPreview, previewTask } from '../dist/scheduler/queue.js';
 
 const FLUSH = () => new Promise(setImmediate);
 const detailTask = (pageIndex, tileX = 0) => ({
@@ -9,7 +9,7 @@ const detailTask = (pageIndex, tileX = 0) => ({
   tileX, tileY: 0, tileWidth: 512, tileHeight: 512,
 });
 
-function setup({ radius = Infinity, roles = ['forward', 'backward', 'detail', 'detail'] } = {}) {
+function setup({ radius = Infinity, abortStale = false, roles = ['forward', 'backward', 'detail', 'detail'] } = {}) {
   let now = 0;
   let wake;
   const time = {
@@ -29,9 +29,9 @@ function setup({ radius = Infinity, roles = ['forward', 'backward', 'detail', 'd
   let detailChecks = 0;
   const scheduler = new ProgressiveRasterScheduler({
     slots: () => slots,
-    render(id, task) {
+    render(id, task, signal) {
       assert.equal(running.has(id), false, `slot ${id} already occupied`);
-      requests.push({ id, task, at: now });
+      requests.push({ id, task, at: now, signal });
       return new Promise((resolve, reject) => running.set(id, { task, resolve, reject }));
     },
     has: ({ key, kind }) => {
@@ -42,7 +42,7 @@ function setup({ radius = Infinity, roles = ['forward', 'backward', 'detail', 'd
     cache: ({ key }) => { cache.add(key); return true; },
     changed: (task, accepted) => changes.push({ key: task.key, accepted }),
     failed() {},
-    prefetchRadius: radius,
+    prefetchRadius: radius, abortStale,
   }, time);
   return {
     scheduler, slots, requests, cache, limits, changes,
@@ -77,56 +77,82 @@ function posted(fixture, kind) {
     .map(({ id, task, at }) => [id, task.pageIndex + 1, at]);
 }
 
-it('starts the visible preview immediately, detail at 200ms, and independent neighbors at 500ms', async () => {
+it('prepares neighbors immediately and waits for idle before detail', async () => {
   const f = setup();
   f.view(2);
   assert.deepEqual(posted(f), [[0, 3, 0]]);
   await f.finish(0);
-  f.advance(199);
-  assert.equal(f.requests.length, 1);
+  assert.deepEqual(posted(f, 'preview'), [[0, 3, 0], [0, 4, 0], [1, 2, 0]]);
+  f.advance(399);
+  assert.deepEqual(posted(f, 'detail'), []);
   f.advance(1);
-  assert.deepEqual(posted(f, 'detail'), [[2, 3, 200]]);
-  f.advance(300);
-  assert.deepEqual(posted(f, 'preview'), [[0, 3, 0], [0, 4, 500], [1, 2, 500]]);
-  await f.finish(0);
-  await f.finish(0);
-  await f.finish(0);
-  assert.deepEqual(posted(f, 'preview').slice(-3), [[0, 5, 500], [0, 6, 500], [0, 7, 500]]);
-  await f.finish(1);
-  assert.deepEqual(posted(f, 'preview').at(-1), [1, 1, 500]);
+  assert.deepEqual(posted(f, 'detail'), [[2, 3, 400]]);
 });
 
-it('rebases 3→8 after the last movement and skips a retained preview on either side', async () => {
-  const f = setup();
+it('keeps adjacent work while panning and cancels stale requests on a distant jump', async () => {
+  const f = setup({abortStale:true});
   f.view(2);
   await f.finish(0);
-  f.advance(500);
-  await f.finish(0); // page 4 remains cached, page 5 is being rendered.
-  f.view(7);
-  assert.deepEqual(posted(f, 'preview').slice(-1), [[0, 5, 500]]);
+  f.view(2);
+  assert.ok(f.requests.every(r=>!r.signal.aborted));
+  await f.finish(0);
+  f.view(12);
+  assert.ok(f.requests[2].signal.aborted && f.requests[3].signal.aborted);
+  assert.deepEqual(posted(f).at(-1), [2,13,0]);
+  await f.finish(2);
+  await f.finish(0);
   await f.finish(1);
-  assert.deepEqual(posted(f, 'preview').at(-1), [1, 8, 500]);
+  f.cache.add(previewTask(13).key);
+  f.advance(99);
+  assert.equal(f.requests.length,5);
+  f.advance(1);
+  assert.deepEqual(posted(f).slice(-2), [[0,12,100],[1,15,100]]);
+  assert.ok(f.cache.has(previewTask(3).key));
+  assert.ok(!f.cache.has(previewTask(4).key));
+});
+
+it('prepares the next spread and changes priorities when reversing at 300ms intervals', async () => {
+  const f = setup({abortStale:true});
+  f.view(8,[8,9]);
+  await f.finish(0);
   await f.finish(1);
+  assert.deepEqual(posted(f).slice(-2), [[0,11,0],[1,8,0]]);
+  await f.finish(0);
+  assert.deepEqual(posted(f).at(-1), [0,12,0]);
   await f.finish(0);
   f.advance(300);
-  f.view(7); // scroll within page 8 also delays the speculative work.
-  f.cache.add(previewTask(8).key);
-  f.advance(499);
-  assert.deepEqual(posted(f, 'preview').at(-1), [1, 8, 500]);
-  f.advance(1);
-  assert.deepEqual(posted(f, 'preview').slice(-2), [[0, 10, 1300], [1, 7, 1300]]);
-  assert.ok(f.cache.has(previewTask(3).key));
+  f.view(10,[10,11]);
+  assert.equal(f.scheduler.prefetchRank(12),0);
+  assert.equal(f.scheduler.prefetchRank(13),1);
+  assert.ok(f.scheduler.prefetchRank(17) > 1);
+  f.advance(300);
+  f.view(8,[8,9]);
+  assert.equal(f.scheduler.prefetchRank(7),0);
+  assert.equal(f.scheduler.prefetchRank(6),1);
+  assert.ok(f.scheduler.prefetchRank(0)>0);
+  assert.deepEqual(posted(f,'detail'),[]);
+  f.advance(400);
+  assert.equal(f.scheduler.prefetchRank(0),-1);
+  assert.equal(posted(f,'detail').length,1);
+});
+
+it('caps bitmap allocation independently of page layout', () => {
+  for (const [widthPts,heightPts] of [[2304,2304],[30000,500],[2000,10000],[1000,1000]]) {
+    const {dpi,bytes} = fitPreview({widthPts,heightPts},16*1024**2);
+    assert.ok(bytes<=16*1024**2 && dpi<=96 && dpi>0);
+    assert.ok(Math.max(widthPts,heightPts)*dpi/72 <= 8192.001);
+  }
 });
 
 it('uses the second detail slot on a different view and drops the previous result', async () => {
-  const f = setup();
+  const f = setup({radius:0});
   f.view(2, [2], [detailTask(2), detailTask(2, 512)]);
   await f.finish(0);
-  f.advance(200);
+  f.advance(400);
   f.view(7);
   await f.finish(0);
-  f.advance(200);
-  assert.deepEqual(posted(f, 'detail'), [[2, 3, 200], [3, 8, 400]]);
+  f.advance(400);
+  assert.deepEqual(posted(f, 'detail'), [[2, 3, 400], [3, 8, 800]]);
   await f.finish(2);
   assert.equal(f.cache.has(detailTask(2).key), false);
   assert.deepEqual(f.changes.at(-1), { key: detailTask(2).key, accepted: false });
@@ -136,11 +162,11 @@ it('uses the second detail slot on a different view and drops the previous resul
 });
 
 it('checks each completed detail key only a constant number of times', async () => {
-  const f = setup();
+  const f = setup({radius:0});
   const tiles = Array.from({ length: 40 }, (_, index) => detailTask(3, 512 * index));
   f.view(2, [2, 3], [detailTask(2), ...tiles]);
   await f.finish(1);
-  f.advance(200);
+  f.advance(400);
   for (const tile of tiles) {
     assert.equal(f.requests.at(-1).task.key, tile.key);
     await f.finish(2);
@@ -153,38 +179,38 @@ it('checks each completed detail key only a constant number of times', async () 
 });
 
 it('adopts a late result when the same document and tile are visible again', async () => {
-  const f = setup();
+  const f = setup({radius:0});
   f.view(2);
   await f.finish(0);
-  f.advance(200);
+  f.advance(400);
   f.view(7);
   await f.finish(0);
   f.view(2);
   await f.finish(2);
-  f.advance(200);
+  f.advance(400);
   assert.ok(f.cache.has(detailTask(2).key));
-  assert.deepEqual(posted(f, 'detail'), [[2, 3, 200]]);
+  assert.deepEqual(posted(f, 'detail'), [[2, 3, 400]]);
 });
 
-it('waits for a real completion when both detail slots are still busy', async () => {
-  const f = setup();
+it('borrows a free preview slot when both detail slots are still busy', async () => {
+  const f = setup({radius:0});
   for (const page of [2, 7, 9]) {
     f.view(page);
     await f.finish(0);
-    f.advance(200);
+    f.advance(400);
   }
-  assert.deepEqual(posted(f, 'detail'), [[2, 3, 200], [3, 8, 400]]);
+  assert.deepEqual(posted(f, 'detail'), [[2, 3, 400], [3, 8, 800], [0, 10, 1200]]);
   await f.finish(2);
-  assert.deepEqual(posted(f, 'detail').at(-1), [2, 10, 600]);
+  assert.equal(posted(f,'detail').length, 3);
   await f.finish(3);
   assert.equal(f.cache.has(detailTask(7).key), false);
-  await f.finish(2);
+  await f.finish(0);
   assert.equal(f.cache.has(detailTask(9).key), true);
 });
 
 it('refreshes readiness, retries after a worker failure and permits detail after a page preview failure', async () => {
-  const f = setup();
-  f.slots[1].available = false;
+  const f = setup({radius:0});
+  for (const slot of f.slots.slice(1)) slot.available = false;
   f.view(2, [2, 3]);
   assert.deepEqual(posted(f), [[0, 3, 0]]);
   f.slots[1].available = true;
@@ -197,12 +223,13 @@ it('refreshes readiness, retries after a worker failure and permits detail after
   assert.deepEqual(posted(f).at(-1), [1, 3, 0]);
   await f.finish(1, new Error('cannot render preview'));
   assert.equal(f.scheduler.previewFailed(2), true);
-  f.advance(200);
-  assert.deepEqual(posted(f, 'detail'), [[2, 3, 200]]);
+  f.slots[1].available = true;
+  f.advance(400);
+  assert.deepEqual(posted(f, 'detail'), [[2, 3, 400]]);
 });
 
 it('keeps physical slot occupancy through a document reset and ignores old rasters', async () => {
-  const f = setup({ roles: ['shared'] });
+  const f = setup({ radius:0, roles: ['shared'] });
   f.view(2);
   f.scheduler.reset();
   f.view(2);
@@ -217,23 +244,50 @@ it('keeps physical slot occupancy through a document reset and ignores old raste
   assert.equal(f.requests.length, 2);
 });
 
-it('limits speculative requests to two pages per direction for a non-worker provider', async () => {
+it('measures a remote radius from both visible edges and respects available bytes', async () => {
   const f = setup({ radius: 2, roles: ['shared', 'shared', 'shared'] });
+  f.limits.scan = false;
   f.view(7, [7, 8]);
   assert.deepEqual(posted(f), [[0, 8, 0], [1, 9, 0]]);
   await f.finish(0);
   await f.finish(1);
-  f.advance(200);
-  await f.finish(0);
-  await f.finish(0);
-  f.limits.scan = false;
-  f.advance(300);
   assert.equal(posted(f, 'preview').length, 2);
   f.limits.scan = true;
   f.scheduler.pump();
-  assert.deepEqual(posted(f, 'preview').slice(-2), [[0, 10, 500], [1, 7, 500]]);
+  assert.deepEqual(posted(f, 'preview').slice(-2), [[0, 10, 0], [1, 7, 0]]);
   await f.finish(0);
   await f.finish(1);
   await f.finish(0);
-  assert.deepEqual(posted(f, 'preview').map(([, page]) => page), [8, 9, 10, 7, 6]);
+  await f.finish(1);
+  assert.deepEqual(posted(f, 'preview').map(([, page]) => page), [8, 9, 10, 7, 11, 6]);
+});
+
+it('keeps rendering ahead across six 300ms turns and resumes detail after settling', async () => {
+  const f = setup({ roles:['shared','shared','shared','shared'], abortStale:true });
+  for (let page=4; page<10; page++) {
+    f.view(page);
+    for (const request of f.requests.slice()) {
+      if (request.finished) continue;
+      request.finished = true;
+      await f.finish(request.id);
+    }
+    assert.ok(f.requests.some(r => r.task.pageIndex === page+1 && r.task.kind === 'preview'));
+    f.advance(300);
+  }
+  assert.equal(posted(f,'detail').length,0);
+  f.advance(100);
+  assert.equal(posted(f,'detail').length,1);
+});
+
+it('runs a forward preview alongside the missing visible page on a spare worker', async () => {
+  const f = setup({abortStale:true});
+  f.limits.scan=false;
+  f.view(3);
+  await f.finish(0);
+  f.limits.scan=true;
+  f.view(4);
+  assert.deepEqual(posted(f).slice(-2),[[0,5,0],[1,6,0]]);
+  f.view(5);
+  assert.equal(f.requests[2].signal.aborted,false);
+  assert.equal(f.requests.filter(r=>r.task.pageIndex===5).length,1);
 });

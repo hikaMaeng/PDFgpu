@@ -1,11 +1,7 @@
 import type { PdfRasterResult } from '../types.js';
 import { previewTask, type DetailTask, type RasterTask } from './queue.js';
 
-const DETAIL_DELAY = 200;
-const PREFETCH_DELAY = 500;
-const DIRECTIONS = [1, -1] as const;
-type Direction = (typeof DIRECTIONS)[number];
-const BACKWARD_FIRST = [-1, 1] as const;
+import { NavigationPlan, SETTLE_MS } from './navigation.js';
 
 export interface ViewerRasterSlot {
   id: number;
@@ -24,6 +20,7 @@ interface Host {
   slots(): ViewerRasterSlot[];
   render(slot: number, task: RasterTask, signal?: AbortSignal): Promise<PdfRasterResult> | undefined;
   has(task: RasterTask): boolean;
+  previewDpi?(pageIndex: number): number;
   canPrefetch(pageIndex: number, anchor: number, bytes?: number): boolean;
   cache(task: RasterTask, raster: PdfRasterResult, prefetchAnchor?: number): boolean;
   changed(task: RasterTask, accepted: boolean): void;
@@ -54,16 +51,10 @@ interface Running {
 /** Holds the latest view and one actual in-flight request per slot. */
 export class ProgressiveRasterScheduler {
   private view?: Viewport;
-  private lastPage?: number;
   private document = 0;
   private detailAfter = 0;
-  private prefetchAfter?: number;
-  private moved = false;
-  private anchor?: number;
-  private cursors = { 1: 0, '-1': 0 };
-  private nextDirection: Direction = 1;
+  private plan: NavigationPlan;
   private tilePlan?: { pendingByPage: Map<number, Set<DetailTask>>; keys: Set<string> };
-  private detailSlot?: number;
   private cancelWake?: () => void;
   private pumping = false;
   private readonly running = new Map<number, Running>();
@@ -71,18 +62,17 @@ export class ProgressiveRasterScheduler {
   private readonly failedDetails = new Set<string>();
   private readonly previewBytes = new Map<number, number>();
 
-  constructor(private readonly host: Host, private readonly time: Clock = clock) {}
+  constructor(private readonly host: Host, private readonly time: Clock = clock) {
+    this.plan = new NavigationPlan(host.prefetchRadius);
+  }
+
+  prefetchRank(page: number) { return this.plan.rank(page); }
 
   invalidate(moved = false): void {
     this.view = undefined;
     this.tilePlan = undefined;
-    this.detailSlot = undefined;
     this.failedDetails.clear();
-    this.detailAfter = this.time.now() + DETAIL_DELAY;
-    if (moved) {
-      this.moved = true;
-      this.prefetchAfter = this.time.now() + PREFETCH_DELAY;
-    }
+    this.detailAfter = this.time.now() + (moved ? SETTLE_MS : 200);
     this.cancelWake?.();
     this.cancelWake = undefined;
   }
@@ -90,24 +80,16 @@ export class ProgressiveRasterScheduler {
   reset(): void {
     this.invalidate();
     this.document += 1;
-    this.lastPage = undefined;
-    this.anchor = undefined;
-    this.nextDirection = 1;
-    this.prefetchAfter = undefined;
-    this.moved = false;
+    this.plan = new NavigationPlan(this.host.prefetchRadius);
     this.failedPreviews.clear();
     this.previewBytes.clear();
     for (const work of this.running.values()) work.controller?.abort();
   }
 
   update(view: Viewport): void {
-    if (this.prefetchAfter === undefined || (!this.moved && this.lastPage !== view.activePage)) {
-      this.prefetchAfter = this.time.now() + PREFETCH_DELAY;
-    }
-    this.moved = false;
-    this.lastPage = view.activePage;
+    this.plan.update(view, this.time.now());
     this.view = view;
-    this.cancelObsoleteRemoteWork(view);
+    this.cancelObsoleteWork(view);
     this.pump();
   }
 
@@ -125,8 +107,7 @@ export class ProgressiveRasterScheduler {
     this.pumping = true;
     try {
       const slots = this.host.slots();
-      const low = slots.filter(({ role }) => role !== 'detail');
-      for (const slot of low) {
+      for (const slot of slots) {
         if (!this.available(slot)) continue;
         const page = view.visiblePages.find((pageIndex) => this.needs(previewTask(pageIndex)));
         const task = page === undefined ? undefined : previewTask(page);
@@ -135,12 +116,12 @@ export class ProgressiveRasterScheduler {
       }
 
       const now = this.time.now();
-      const prefetchAfter = this.prefetchAfter ?? now;
-      if (now >= this.detailAfter) this.advanceDetail(view, slots.filter(({ role }) => role === 'detail' || role === 'shared'));
-      if (now >= prefetchAfter) this.advancePrefetch(view, low);
+      const candidates = this.plan.candidates(view, now);
+      if (now >= this.detailAfter) this.advanceDetail(view, slots);
+      this.advancePrefetch(view, slots, candidates);
 
       this.cancelWake?.();
-      const nextWake = Math.min(this.detailAfter > now ? this.detailAfter : Infinity, prefetchAfter > now ? prefetchAfter : Infinity);
+      const nextWake = Math.min(this.detailAfter > now ? this.detailAfter : Infinity, this.plan.nextWake(now));
       this.cancelWake = nextWake < Infinity ? this.time.wake(this.pump, nextWake - now) : undefined;
     } finally {
       this.pumping = false;
@@ -165,9 +146,10 @@ export class ProgressiveRasterScheduler {
   }
 
   private advanceDetail(view: Viewport, slots: ViewerRasterSlot[]): void {
-    const assigned = slots.find(({ id }) => id === this.detailSlot);
-    const slot = assigned ?? slots.find((candidate) => this.available(candidate));
-    if (!slot || !this.available(slot)) return;
+    const slot = slots.find(candidate => candidate.role === 'detail' && this.available(candidate))
+      ?? slots.find(candidate => this.available(candidate));
+    if (!slot || Array.from(this.running.values()).some(work =>
+      work.document === this.document && work.task.kind === 'detail' && this.detailPlan(view).keys.has(work.task.key))) return;
     const { pendingByPage } = this.detailPlan(view);
     for (const [pageIndex, pending] of pendingByPage) {
       if (!this.previewFailed(pageIndex) && !this.host.has(previewTask(pageIndex))) continue;
@@ -177,7 +159,7 @@ export class ProgressiveRasterScheduler {
           continue;
         }
         if (this.isRunning(tile.key)) continue;
-        if (this.start(slot, tile)) this.detailSlot = slot.id;
+        this.start(slot, tile);
         return;
       }
       if (!pending.size) pendingByPage.delete(pageIndex);
@@ -199,45 +181,39 @@ export class ProgressiveRasterScheduler {
     return this.tilePlan;
   }
 
-  private advancePrefetch(view: Viewport, slots: ViewerRasterSlot[]): void {
-    // Leave available preview capacity for the next frame when a visible
-    // preview was unable to start, or is still being produced.
-    if (view.visiblePages.some((page) => !this.previewFailed(page) && !this.host.has(previewTask(page)))) return;
-    const anchor = view.activePage;
-    if (anchor !== this.anchor) {
-      this.anchor = anchor;
-      for (const direction of DIRECTIONS) this.cursors[direction] = anchor + direction;
+  private advancePrefetch(view: Viewport, slots: ViewerRasterSlot[], candidates: readonly number[]): void {
+    const pending = view.visiblePages.some(page => !this.previewFailed(page) && !this.host.has(previewTask(page)));
+    if (pending && (!this.plan.moving || slots.length < 3 || view.visiblePages.some(page => this.needs(previewTask(page))))) return;
+    // Keep capacity for an urgent turn. A single worker can speculate only while idle.
+    const free = slots.filter(slot => this.available(slot));
+    const limit = Math.max(1, Math.min(2, slots.length - 1));
+    let budget = pending ? 1 : limit;
+    for (const { task } of this.running.values()) {
+      if (task.kind === 'preview' && !view.visiblePages.includes(task.pageIndex)) budget--;
     }
-    const order = slots.length === 1 && this.nextDirection === -1 ? BACKWARD_FIRST : DIRECTIONS;
-    for (const direction of order) {
-      const role = direction === 1 ? 'forward' : 'backward';
-      const dedicated = slots.find((slot) => slot.role === role);
-      const slot = dedicated ?? slots.find((candidate) => this.available(candidate));
-      if (!slot || !this.available(slot)) continue;
-      const inside = (page: number) => page >= 0 && page < view.pageCount && Math.abs(page - anchor) <= this.host.prefetchRadius;
-      let page = this.cursors[direction];
-      while (inside(page) && (this.previewFailed(page) || this.host.has(previewTask(page)))) page += direction;
-      this.cursors[direction] = page;
-      if (!inside(page)) continue;
+    for (const page of candidates) {
+      if (budget <= 0 || !free.length) break;
       const task = previewTask(page);
-      if (this.needs(task) && this.host.canPrefetch(page, anchor, this.previewBytes.get(page)) && this.start(slot, task)) {
-        this.nextDirection = direction === 1 ? -1 : 1;
-      }
+      if (!this.needs(task) || !this.host.canPrefetch(page, view.activePage, this.previewBytes.get(page))) continue;
+      if (this.start(free.shift()!, task)) budget--;
     }
   }
 
-  private cancelObsoleteRemoteWork(view: Viewport): void {
+  private cancelObsoleteWork(view: Viewport): void {
     if (!this.host.abortStale) return;
     for (const work of this.running.values()) {
       if (work.document !== this.document || !work.controller) continue;
       const { task } = work;
-      const wanted = task.kind === 'preview' ? view.visiblePages.includes(task.pageIndex)
+      const wanted = task.kind === 'preview' ? view.visiblePages.includes(task.pageIndex) || this.plan.rank(task.pageIndex) >= 0
         : this.detailPlan(view).keys.has(task.key);
       if (!wanted) work.controller.abort();
     }
   }
 
   private start(slot: ViewerRasterSlot, task: RasterTask): boolean {
+    if (task.kind === 'preview' && this.host.previewDpi) {
+      task = { ...task, dpi: this.host.previewDpi(task.pageIndex) };
+    }
     const document = this.document;
     const controller = this.host.abortStale ? new AbortController() : undefined;
     let result: Promise<PdfRasterResult> | undefined;
@@ -279,9 +255,15 @@ export class ProgressiveRasterScheduler {
       this.failedDetails.add(task.key);
       return false;
     }
-    const anchor = view?.activePage ?? this.lastPage;
-    if (view?.visiblePages.includes(task.pageIndex)) return this.host.cache(task, raster);
-    if (anchor === undefined || Math.abs(task.pageIndex - anchor) > this.host.prefetchRadius) return false;
+    const anchor = view?.activePage;
+    if (view?.visiblePages.includes(task.pageIndex)) {
+      if (this.host.cache(task, raster)) return true;
+      if (this.host.previewDpi && task.dpi > this.host.previewDpi(task.pageIndex)) return false;
+      // An oversized response from a provider ignoring DPI must not spin the queue.
+      this.failedPreviews.add(task.pageIndex);
+      return false;
+    }
+    if (anchor === undefined || this.plan.rank(task.pageIndex) < 0) return false;
     const accepted = this.host.cache(task, raster, anchor);
     if (!accepted) this.previewBytes.set(task.pageIndex, raster.width * raster.height * 4);
     return accepted;

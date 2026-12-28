@@ -87,6 +87,9 @@ export interface PdfRasterProvider {
     readonly kind?: PdfRasterProviderKind;
     readonly endpoint?: string;
     readonly queueDepth?: number;
+    /** Skip speculative requests that would wait on transport. */
+    canPrefetchPage?(pageIndex: number): boolean;
+    subscribePrefetchReady?(listener: () => void): () => void;
 }
 export type PdfDocumentEngine = PdfRasterProvider;
 export interface PdfGpuViewerOptions {

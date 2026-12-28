@@ -3,7 +3,7 @@ import { findPageAtViewportPoint, pageRectToViewportRect, projectOverlaysForVisi
 import { RasterCache } from '../scheduler/byteBudgetCache.js';
 import { DEFAULT_COLOR_ADJUSTMENTS, updateColorAdjustments } from '../render/colorAdjustments.js';
 import { backingSize, PageRenderer } from '../render/renderer.js';
-import { detailSourceScale, detailTileVisible, previewTask, PREVIEW_DPI, visibleDetailTiles, type RasterTask, type ViewportBounds } from '../scheduler/queue.js';
+import { fitPreview, detailSourceScale, detailTileVisible, previewTask, PREVIEW_DPI, visibleDetailTiles, type RasterTask, type ViewportBounds } from '../scheduler/queue.js';
 import { ProgressiveRasterScheduler, type ViewerRasterSlot } from '../scheduler/progressive.js';
 import { WorkerPoolPdfEngine } from '../engine/workerPoolEngine.js';
 import { captureSourceRect, captureTile } from './capture.js';
@@ -54,7 +54,7 @@ const LOAD_PARSE_TRANSITION_MS = 900;
 const LOAD_READY_TRANSITION_MS = 1400;
 const PREVIEW_CACHE_BYTES = 64 * 1024 * 1024;
 const DETAIL_CACHE_BYTES = 128 * 1024 * 1024;
-const FALLBACK_PREFETCH_RADIUS = 2;
+const MAX_PREFETCH_RADIUS = 12;
 
 const VIEWPORT_REGION_ROLE = 'region';
 const VIEWPORT_REGION_LABEL = 'PDF viewer';
@@ -201,17 +201,18 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     this.detailCache = new RasterCache({ maxBytes: DETAIL_CACHE_BYTES, onRelease });
 
     const pool = this.engine instanceof WorkerPoolPdfEngine ? this.engine : undefined;
-    const limit = this.engine.kind === 'in-memory' ? 8 : 3;
+    const limit = this.engine.canPrefetchPage ? 4 : this.engine.kind === 'in-memory' ? 8 : 3;
     const sharedSlots = Array.from({ length: clamp(1, limit, this.engine.queueDepth ?? 1) }, (_, id): ViewerRasterSlot => ({
       id, role: 'shared', available: true,
     }));
     const slots = () => pool?.getViewerSlots() ?? sharedSlots;
     this.scheduler = new ProgressiveRasterScheduler({
       slots,
+      previewDpi: page => this.previewSize(page).dpi,
       render: (slot, task, signal) => {
         const detectSkew = task.kind === 'preview' && this.shouldDetectSkew(task.pageIndex);
         if (!pool) return this.renderRaster(task, signal);
-        const render = pool.tryRenderForViewer(slot, task, detectSkew);
+        const render = pool.tryRenderForViewer(slot, task, detectSkew, signal);
         return detectSkew ? render?.then((raster) => ({ ...raster, skewDegrees: raster.skewDegrees ?? 0 })) : render;
       },
       has: (task) => task.kind === 'preview'
@@ -221,8 +222,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       cache: (task, raster, anchor) => this.storeRaster(task, raster, anchor),
       changed: (task, accepted) => this.onRasterChanged(task, accepted),
       failed: (error) => console.error('[pdfgpu] render failed', error),
-      prefetchRadius: pool ? Infinity : FALLBACK_PREFETCH_RADIUS,
-      abortStale: this.engine.kind === 'webapi' || this.engine.kind === 'websocket',
+      prefetchRadius: pool || this.engine.canPrefetchPage ? MAX_PREFETCH_RADIUS : 2,
+      abortStale: !!pool || this.engine.kind === 'webapi' || this.engine.kind === 'websocket',
     });
     this.state.queueDepth = slots().length;
     this.snapshot = { ...this.state, visiblePages: [] };
@@ -231,7 +232,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
       mode: viewerModeFromParts(this.state.scrollMode, this.state.viewMode),
       pairing: this.state.spreadPairing,
     });
-    this.unsubscribeSlots = pool?.subscribeViewerSlots(() => {
+    this.unsubscribeSlots = pool ? pool.subscribeViewerSlots(() => {
       if (this.disposed) return;
       const depth = slots().length;
       if (this.state.queueDepth !== depth) {
@@ -239,7 +240,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
         this.notify();
       }
       this.scheduler.pump();
-    });
+    }) : this.engine.subscribePrefetchReady?.(this.scheduler.pump);
   }
 
   async initialize(): Promise<void> {
@@ -762,6 +763,15 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     const activePage = normalizedActive ?? this.visiblePages[0];
     if (activePage !== undefined) {
       const pages = [...this.visiblePages].sort((a, b) => Math.abs(a - activePage) - Math.abs(b - activePage));
+      // A zoom-out can bring more large sheets into view than the previous
+      // per-page allocation allowed. Re-render them at the smaller scale.
+      if (pages.length > 4) {
+        for (const index of pages) {
+          const key = previewTask(index).key;
+          const cached = this.previewCache.get(key);
+          if (cached && cached.bytes > PREVIEW_CACHE_BYTES / pages.length) this.previewCache.delete(key);
+        }
+      }
       this.previewCache.prune(this.previewKeepKeys());
       this.scheduler.update({
         activePage,
@@ -822,16 +832,21 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private previewKeepKeys(pageIndex?: number, anchor?: number): Set<string> {
     const keep = new Set(this.visiblePages.map((page) => previewTask(page).key));
     if (pageIndex === undefined || anchor === undefined) return keep;
-    const distance = Math.abs(pageIndex - anchor);
+    const rank = this.scheduler.prefetchRank(pageIndex);
     for (const entry of this.previewCache.values()) {
-      if (Math.abs(entry.pageIndex - anchor) <= distance) keep.add(entry.key);
+      const other = this.scheduler.prefetchRank(entry.pageIndex);
+      if (other >= 0 && other <= rank) keep.add(entry.key);
     }
     return keep;
   }
 
+  private previewSize(pageIndex: number) {
+    return fitPreview(this.manifest!.pages[pageIndex], PREVIEW_CACHE_BYTES / Math.max(4, this.visiblePages.length));
+  }
+
   private canPrefetch(pageIndex: number, anchor: number, bytes?: number): boolean {
-    const page = this.pageSizes[pageIndex];
-    return !!page && this.previewCache.canFit(bytes ?? page.width * page.height * 4, this.previewKeepKeys(pageIndex, anchor));
+    if (this.engine.canPrefetchPage?.(pageIndex) === false) return false;
+    return this.previewCache.canFit(bytes ?? this.previewSize(pageIndex).bytes, this.previewKeepKeys(pageIndex, anchor));
   }
 
   private detailKeepKeys(bounds: ViewportBounds): Set<string> {
@@ -853,7 +868,10 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     if (!isPreview && raster.dpi !== task.dpi) return false;
     const cache = isPreview ? this.previewCache : this.detailCache;
     const keep = isPreview ? this.previewKeepKeys(task.pageIndex, prefetchAnchor) : this.detailKeepKeys(this.viewportBounds());
-    if ((!isPreview || prefetchAnchor !== undefined) && !cache.canFit(raster.width * raster.height * 4, keep)) return false;
+    if (isPreview && raster.dpi > this.previewSize(task.pageIndex).dpi &&
+        raster.width * raster.height * 4 > PREVIEW_CACHE_BYTES / Math.max(4, this.visiblePages.length)) return false;
+    keep.delete(task.key);
+    if (!cache.canFit(raster.width * raster.height * 4, keep)) return false;
     if (isPreview && raster.skewDegrees !== undefined && this.shouldDetectSkew(task.pageIndex)) {
       const degrees = raster.skewDegrees;
       const skew = Math.abs(degrees) >= MIN_DESKEW_DEGREES && Math.abs(degrees) <= 3 ? degrees : 0;

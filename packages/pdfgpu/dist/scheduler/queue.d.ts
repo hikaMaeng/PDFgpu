@@ -29,4 +29,12 @@ export declare function detailSourceScale(dpi: number, baseScale: number): numbe
 export declare function detailTileVisible(tile: Pick<DetailTask, 'tileX' | 'tileY' | 'tileWidth' | 'tileHeight'>, page: PositionedPage, viewport: ViewportBounds, sourceScale: number): boolean;
 /** Describes the intersecting tiles of one page, from the visible centre out. */
 export declare function visibleDetailTiles(page: PositionedPage, viewport: ViewportBounds, dpi: number, sourceScale: number, rasterWidth: number, rasterHeight: number): DetailTask[];
+/** Layout remains at 96 DPI. Only the bitmap allocation shrinks for large sheets. */
+export declare function fitPreview(page: {
+    widthPts: number;
+    heightPts: number;
+}, budget: number): {
+    dpi: number;
+    bytes: number;
+};
 export {};

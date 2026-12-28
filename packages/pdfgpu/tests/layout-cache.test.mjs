@@ -207,7 +207,7 @@ describe('texture cache', () => {
     assert.equal(cache.has('p5'), false);
   });
 
-  it('protects visible raster keys while adding new tiles', () => {
+  it('keeps the visible tile within budget when new tiles are also protected', () => {
     const cache = new RasterCache({ maxBytes: 80 });
     const entry = (key, pageIndex) => ({
       key,
@@ -235,8 +235,9 @@ describe('texture cache', () => {
     ]));
 
     assert.equal(cache.has('detail/0/192/0/0'), true);
-    assert.equal(cache.has('detail/0/192/0/512'), true);
-    assert.equal(cache.has('detail/0/192/0/1024'), true);
+    assert.equal(cache.has('detail/0/192/0/512'), false);
+    assert.equal(cache.has('detail/0/192/0/1024'), false);
+    assert.equal(cache.usedBytes, 64);
   });
 
   it('normalizes detail dpi', () => {
@@ -256,4 +257,16 @@ describe('texture cache', () => {
     assert.equal(cache.usedBytes, 800);
   });
 
+});
+
+it('rejects a second oversized protected preview and releases its bitmap', () => {
+  const freed = [];
+  const cache = new RasterCache({maxBytes:64*1024**2, onRelease:source=>freed.push(source)});
+  const a=makeBitmapEntry('a',3072,3072,createBitmap());
+  const b=makeBitmapEntry('b',3072,3072,createBitmap());
+  const keep=new Set(['a','b']);
+  cache.set(a,keep);
+  cache.set(b,keep);
+  assert.equal(cache.usedBytes,36*1024**2);
+  assert.deepEqual(freed,[b.source]);
 });

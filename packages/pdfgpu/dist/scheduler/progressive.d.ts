@@ -15,6 +15,7 @@ interface Host {
     slots(): ViewerRasterSlot[];
     render(slot: number, task: RasterTask, signal?: AbortSignal): Promise<PdfRasterResult> | undefined;
     has(task: RasterTask): boolean;
+    previewDpi?(pageIndex: number): number;
     canPrefetch(pageIndex: number, anchor: number, bytes?: number): boolean;
     cache(task: RasterTask, raster: PdfRasterResult, prefetchAnchor?: number): boolean;
     changed(task: RasterTask, accepted: boolean): void;
@@ -31,16 +32,10 @@ export declare class ProgressiveRasterScheduler {
     private readonly host;
     private readonly time;
     private view?;
-    private lastPage?;
     private document;
     private detailAfter;
-    private prefetchAfter?;
-    private moved;
-    private anchor?;
-    private cursors;
-    private nextDirection;
+    private plan;
     private tilePlan?;
-    private detailSlot?;
     private cancelWake?;
     private pumping;
     private readonly running;
@@ -48,6 +43,7 @@ export declare class ProgressiveRasterScheduler {
     private readonly failedDetails;
     private readonly previewBytes;
     constructor(host: Host, time?: Clock);
+    prefetchRank(page: number): number;
     invalidate(moved?: boolean): void;
     reset(): void;
     update(view: Viewport): void;
@@ -60,7 +56,7 @@ export declare class ProgressiveRasterScheduler {
     private advanceDetail;
     private detailPlan;
     private advancePrefetch;
-    private cancelObsoleteRemoteWork;
+    private cancelObsoleteWork;
     private start;
     private accept;
 }

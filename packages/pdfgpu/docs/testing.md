@@ -106,7 +106,7 @@ tarball의 `files` 목록에는 `dist`, 문서, PDFium vendor 자산만 포함�
 - 스크롤 후 visible/active 페이지 detail 타일 재배치 확인
 - 빠른 스크롤/ctrl-wheel 입력 후 queue 과부하 없이 canvas와 page shell이 유지되는지 확인
 - 로딩 전 페이지 shell placeholder가 유지되고, cache 도착 후 canvas 합성으로 교체되는 구조 확인
-- 화면 프리뷰의 즉시 발행, 상세 200ms, 프리캐시 500ms, 워커당 한 건, 문서 및 화면 전환을 제어된 시간으로 검증 (`tests/progressive-scheduler.test.mjs`)
+- 가상 시계로 300ms마다 쪽을 넘겨 다음 펼침의 준비 순서, 400ms 정지 후 상세 타일, 방향 전환과 문서 교체를 검증 (`tests/progressive-scheduler.test.mjs`)
 - 파일 업로드 재로딩 시 이전 문서 잔상 없음 확인
 - WebGPU 미지원 브라우저 노출 경로 확인(브라우저 환경 별도)
 
