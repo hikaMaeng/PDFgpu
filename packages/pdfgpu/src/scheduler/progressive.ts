@@ -1,7 +1,9 @@
 import type { PdfRasterResult } from '../types.js';
 import { previewTask, type DetailTask, type RasterTask } from './queue.js';
 
-import { NavigationPlan, SETTLE_MS } from './navigation.js';
+import { NavigationPlan } from './navigation.js';
+
+const DETAIL_DELAY_MS = 100;
 
 export interface ViewerRasterSlot {
   id: number;
@@ -68,11 +70,11 @@ export class ProgressiveRasterScheduler {
 
   prefetchRank(page: number) { return this.plan.rank(page); }
 
-  invalidate(moved = false): void {
+  invalidate(): void {
     this.view = undefined;
     this.tilePlan = undefined;
     this.failedDetails.clear();
-    this.detailAfter = this.time.now() + (moved ? SETTLE_MS : 200);
+    this.detailAfter = this.time.now() + DETAIL_DELAY_MS;
     this.cancelWake?.();
     this.cancelWake = undefined;
   }

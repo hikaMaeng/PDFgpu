@@ -306,7 +306,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     if (this.state.deskew === enabled) return;
     this.state.deskew = enabled;
     this.pendingGeometry = true;
-    this.scheduleUpdate(true);
+    this.scheduleUpdate();
     this.notify();
   }
 
@@ -422,7 +422,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     );
     // Read back: the browser clamps at the end of the document.
     this.pageModeAnchorScrollTop = this.viewport.scrollTop;
-    this.scheduleUpdate(true);
+    this.scheduleUpdate();
     this.notify();
   }
 
@@ -1318,8 +1318,8 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
     return best;
   }
 
-  private scheduleUpdate(moved = false) {
-    this.scheduler.invalidate(moved);
+  private scheduleUpdate() {
+    this.scheduler.invalidate();
     this.pendingLayout = true;
     this.scheduleFrame();
   }
@@ -1387,7 +1387,7 @@ class PdfGpuViewerControllerImpl implements PdfGpuViewerController, PdfGpuCaptur
   private onScroll = () => {
     const last = this.frameGeometry;
     if (last?.top === this.viewport.scrollTop && last.left === (this.viewport.scrollLeft || 0)) return;
-    this.scheduleUpdate(true);
+    this.scheduleUpdate();
   };
 
   private onWheel = (event: WheelEvent) => {

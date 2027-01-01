@@ -87,7 +87,7 @@ class PdfGpuViewerControllerImpl {
             const last = this.frameGeometry;
             if (last?.top === this.viewport.scrollTop && last.left === (this.viewport.scrollLeft || 0))
                 return;
-            this.scheduleUpdate(true);
+            this.scheduleUpdate();
         };
         this.onWheel = (event) => {
             const transition = reduceViewerInteraction(this.interaction, {
@@ -298,7 +298,7 @@ class PdfGpuViewerControllerImpl {
             return;
         this.state.deskew = enabled;
         this.pendingGeometry = true;
-        this.scheduleUpdate(true);
+        this.scheduleUpdate();
         this.notify();
     }
     zoomIn() {
@@ -408,7 +408,7 @@ class PdfGpuViewerControllerImpl {
         this.viewport.scrollTop = Math.max(0, position.top + position.height / 2 - (this.viewport.clientHeight || 1) / 2);
         // Read back: the browser clamps at the end of the document.
         this.pageModeAnchorScrollTop = this.viewport.scrollTop;
-        this.scheduleUpdate(true);
+        this.scheduleUpdate();
         this.notify();
     }
     async captureRegion(start, end, options = {}) {
@@ -1280,8 +1280,8 @@ class PdfGpuViewerControllerImpl {
         }
         return best;
     }
-    scheduleUpdate(moved = false) {
-        this.scheduler.invalidate(moved);
+    scheduleUpdate() {
+        this.scheduler.invalidate();
         this.pendingLayout = true;
         this.scheduleFrame();
     }

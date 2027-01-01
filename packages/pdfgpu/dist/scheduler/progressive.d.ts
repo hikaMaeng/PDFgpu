@@ -44,7 +44,7 @@ export declare class ProgressiveRasterScheduler {
     private readonly previewBytes;
     constructor(host: Host, time?: Clock);
     prefetchRank(page: number): number;
-    invalidate(moved?: boolean): void;
+    invalidate(): void;
     reset(): void;
     update(view: Viewport): void;
     previewFailed(pageIndex: number): boolean;

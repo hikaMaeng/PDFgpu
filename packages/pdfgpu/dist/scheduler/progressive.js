@@ -1,5 +1,6 @@
 import { previewTask } from './queue.js';
-import { NavigationPlan, SETTLE_MS } from './navigation.js';
+import { NavigationPlan } from './navigation.js';
+const DETAIL_DELAY_MS = 100;
 const clock = {
     now: () => performance.now(),
     wake(callback, delay) {
@@ -51,11 +52,11 @@ export class ProgressiveRasterScheduler {
         this.plan = new NavigationPlan(host.prefetchRadius);
     }
     prefetchRank(page) { return this.plan.rank(page); }
-    invalidate(moved = false) {
+    invalidate() {
         this.view = undefined;
         this.tilePlan = undefined;
         this.failedDetails.clear();
-        this.detailAfter = this.time.now() + (moved ? SETTLE_MS : 200);
+        this.detailAfter = this.time.now() + DETAIL_DELAY_MS;
         this.cancelWake?.();
         this.cancelWake = undefined;
     }
